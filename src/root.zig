@@ -98,7 +98,8 @@ test "Pure-Zig synthetic Apache Parquet reader (Thrift Compact + PLAIN + Snappy)
         fn u(b: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v_in: u64) !void {
             var v = v_in;
             while (true) {
-                var c: u8 = @intCast(v & 0x7f); v >>= 7;
+                var c: u8 = @intCast(v & 0x7f);
+                v >>= 7;
                 if (v != 0) c |= 0x80;
                 try b.append(a, c);
                 if (v == 0) break;
@@ -109,7 +110,9 @@ test "Pure-Zig synthetic Apache Parquet reader (Thrift Compact + PLAIN + Snappy)
             try u(b, a, @bitCast((v << 1) ^ (v >> 63)));
         }
         fn str(b: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, tag: u8, s: []const u8) !void {
-            try b.append(a, tag); try u(b, a, s.len); try b.appendSlice(a, s);
+            try b.append(a, tag);
+            try u(b, a, s.len);
+            try b.appendSlice(a, s);
         }
     };
 
@@ -119,22 +122,32 @@ test "Pure-Zig synthetic Apache Parquet reader (Thrift Compact + PLAIN + Snappy)
 
     const page_off: i64 = @intCast(file_buf.items.len);
     const plen: i64 = @intCast(page_payload.items.len);
-    try W.zi(&file_buf, gpa, 0x15, 0); try W.zi(&file_buf, gpa, 0x15, plen); try W.zi(&file_buf, gpa, 0x15, plen);
+    try W.zi(&file_buf, gpa, 0x15, 0);
+    try W.zi(&file_buf, gpa, 0x15, plen);
+    try W.zi(&file_buf, gpa, 0x15, plen);
     try file_buf.append(gpa, 0x2c); // DataPageHeader
-    try W.zi(&file_buf, gpa, 0x15, 2); try W.zi(&file_buf, gpa, 0x15, 0);
+    try W.zi(&file_buf, gpa, 0x15, 2);
+    try W.zi(&file_buf, gpa, 0x15, 0);
     try file_buf.appendSlice(gpa, &.{ 0x00, 0x00 });
     try file_buf.appendSlice(gpa, page_payload.items);
     const total_chunk_sz: i64 = @as(i64, @intCast(file_buf.items.len)) - page_off;
 
     const foot_start = file_buf.items.len;
     try file_buf.appendSlice(gpa, &.{ 0x29, 0x2c }); // field 2: schema[2]
-    try W.str(&file_buf, gpa, 0x48, "root"); try W.zi(&file_buf, gpa, 0x15, 1); try file_buf.append(gpa, 0x00);
-    try W.zi(&file_buf, gpa, 0x35, 0); try W.str(&file_buf, gpa, 0x18, "text"); try file_buf.append(gpa, 0x00);
+    try W.str(&file_buf, gpa, 0x48, "root");
+    try W.zi(&file_buf, gpa, 0x15, 1);
+    try file_buf.append(gpa, 0x00);
+    try W.zi(&file_buf, gpa, 0x35, 0);
+    try W.str(&file_buf, gpa, 0x18, "text");
+    try file_buf.append(gpa, 0x00);
     try file_buf.appendSlice(gpa, &.{ 0x29, 0x1c, 0x19, 0x1c, 0x3c }); // row_groups[1].columns[1].meta_data
     try W.zi(&file_buf, gpa, 0x15, 6); // BYTE_ARRAY
-    try file_buf.append(gpa, 0x29); try W.str(&file_buf, gpa, 0x18, "text");
-    try W.zi(&file_buf, gpa, 0x15, 0); try W.zi(&file_buf, gpa, 0x16, 2);
-    try W.zi(&file_buf, gpa, 0x26, total_chunk_sz); try W.zi(&file_buf, gpa, 0x26, page_off);
+    try file_buf.append(gpa, 0x29);
+    try W.str(&file_buf, gpa, 0x18, "text");
+    try W.zi(&file_buf, gpa, 0x15, 0);
+    try W.zi(&file_buf, gpa, 0x16, 2);
+    try W.zi(&file_buf, gpa, 0x26, total_chunk_sz);
+    try W.zi(&file_buf, gpa, 0x26, page_off);
     try file_buf.appendSlice(gpa, &.{ 0x00, 0x00, 0x00, 0x00 });
 
     var flb: [4]u8 = undefined;
@@ -223,16 +236,22 @@ test "GPU continual .qstate exact save/resume parity" {
     defer gpa.free(ckpt_p);
     try state.atomicSaveWeights(gpa, io, ckpt_p, base.lay, 0, base.W);
 
-    const dir_cont = try std.fmt.allocPrint(gpa, "{s}/cont", .{dir_path}); defer gpa.free(dir_cont);
-    const dir_split = try std.fmt.allocPrint(gpa, "{s}/split", .{dir_path}); defer gpa.free(dir_split);
+    const dir_cont = try std.fmt.allocPrint(gpa, "{s}/cont", .{dir_path});
+    defer gpa.free(dir_cont);
+    const dir_split = try std.fmt.allocPrint(gpa, "{s}/split", .{dir_path});
+    defer gpa.free(dir_split);
     try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_cont, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 99, .log_every = 100, .save_every = 100 });
     try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_split, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 99, .log_every = 100, .save_every = 100 });
     try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_split, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 99, .log_every = 100, .save_every = 100, .resume_latest = true });
 
-    const p_cont = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_cont}); defer gpa.free(p_cont);
-    const p_split = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_split}); defer gpa.free(p_split);
-    var m_cont = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_cont, true); defer m_cont.deinit(gpa);
-    var m_split = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_split, true); defer m_split.deinit(gpa);
+    const p_cont = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_cont});
+    defer gpa.free(p_cont);
+    const p_split = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_split});
+    defer gpa.free(p_split);
+    var m_cont = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_cont, true);
+    defer m_cont.deinit(gpa);
+    var m_split = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_split, true);
+    defer m_split.deinit(gpa);
     try std.testing.expectEqual(@as(u64, 4), m_cont.opt_step);
     try std.testing.expectEqual(@as(u64, 4), m_split.opt_step);
     var max_diff: f32 = 0.0;
@@ -242,42 +261,66 @@ test "GPU continual .qstate exact save/resume parity" {
 
 test "GPU Blackwell MXFP8 exact .qstate resume parity and BF16 step equivalence" {
     if (!mxfp8.enabled) return;
-    const gpa = std.testing.allocator; const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{}); defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa); defer gpa.free(dir_path);
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
 
     const unit = "Blackwell MXFP8 E4M3 UE8M0 Quaternion Householder continual resume parity test! ";
     var txt_buf: [unit.len * 16]u8 = undefined;
     for (0..16) |i| @memcpy(txt_buf[i * unit.len ..][0..unit.len], unit);
-    const data_p = try std.fmt.allocPrint(gpa, "{s}/mx.txt", .{dir_path}); defer gpa.free(data_p);
-    { const f = try std.Io.Dir.cwd().createFile(io, data_p, .{ .truncate = true }); defer f.close(io); try f.writeStreamingAll(io, &txt_buf); }
+    const data_p = try std.fmt.allocPrint(gpa, "{s}/mx.txt", .{dir_path});
+    defer gpa.free(data_p);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, data_p, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, &txt_buf);
+    }
 
-    var base = try qhn.cpu.CpuModel.initRandom(gpa, 64, 4, 16, 123); defer base.deinit(gpa);
-    const ckpt_p = try std.fmt.allocPrint(gpa, "{s}/base.safetensors", .{dir_path}); defer gpa.free(ckpt_p);
+    var base = try qhn.cpu.CpuModel.initRandom(gpa, 64, 4, 16, 123);
+    defer base.deinit(gpa);
+    const ckpt_p = try std.fmt.allocPrint(gpa, "{s}/base.safetensors", .{dir_path});
+    defer gpa.free(ckpt_p);
     try state.atomicSaveWeights(gpa, io, ckpt_p, base.lay, 0, base.W);
 
-    const dir_bf16 = try std.fmt.allocPrint(gpa, "{s}/bf16", .{dir_path}); defer gpa.free(dir_bf16);
-    const dir_mx_c = try std.fmt.allocPrint(gpa, "{s}/mx_cont", .{dir_path}); defer gpa.free(dir_mx_c);
-    const dir_mx_s = try std.fmt.allocPrint(gpa, "{s}/mx_split", .{dir_path}); defer gpa.free(dir_mx_s);
+    const dir_bf16 = try std.fmt.allocPrint(gpa, "{s}/bf16", .{dir_path});
+    defer gpa.free(dir_bf16);
+    const dir_mx_c = try std.fmt.allocPrint(gpa, "{s}/mx_cont", .{dir_path});
+    defer gpa.free(dir_mx_c);
+    const dir_mx_s = try std.fmt.allocPrint(gpa, "{s}/mx_split", .{dir_path});
+    defer gpa.free(dir_mx_s);
     try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_bf16, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .bf16 });
     try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_c, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
     try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
     try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8, .resume_latest = true });
 
-    const p_bf = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_bf16}); defer gpa.free(p_bf);
-    const p_mc = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_mx_c}); defer gpa.free(p_mc);
-    const p_ms = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_mx_s}); defer gpa.free(p_ms);
-    var m_bf = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_bf, true); defer m_bf.deinit(gpa);
-    var m_mc = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_mc, true); defer m_mc.deinit(gpa);
-    var m_ms = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_ms, true); defer m_ms.deinit(gpa);
+    const p_bf = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_bf16});
+    defer gpa.free(p_bf);
+    const p_mc = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_mx_c});
+    defer gpa.free(p_mc);
+    const p_ms = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_mx_s});
+    defer gpa.free(p_ms);
+    var m_bf = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_bf, true);
+    defer m_bf.deinit(gpa);
+    var m_mc = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_mc, true);
+    defer m_mc.deinit(gpa);
+    var m_ms = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_ms, true);
+    defer m_ms.deinit(gpa);
 
     var max_resume_diff: f32 = 0.0;
     for (m_mc.W, m_ms.W) |a, b| max_resume_diff = @max(max_resume_diff, @abs(a - b));
     try std.testing.expect(max_resume_diff < 1.0e-5);
-    var dot: f64 = 0.0; var n1: f64 = 0.0; var n2: f64 = 0.0;
+    var dot: f64 = 0.0;
+    var n1: f64 = 0.0;
+    var n2: f64 = 0.0;
     for (base.W, m_bf.W, m_mc.W) |w0, wb, wm| {
-        const db: f64 = wb - w0; const dm: f64 = wm - w0;
-        dot += db * dm; n1 += db * db; n2 += dm * dm;
+        const db: f64 = wb - w0;
+        const dm: f64 = wm - w0;
+        dot += db * dm;
+        n1 += db * db;
+        n2 += dm * dm;
     }
     const cos_upd = dot / (@sqrt(n1) * @sqrt(n2) + 1.0e-12);
     std.debug.print("[mxfp8 test] resume_max_diff={e:.2} 4step_update_cos={d:.5}\n", .{ max_resume_diff, cos_upd });

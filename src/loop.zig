@@ -18,7 +18,9 @@ const mxfp8 = @import("mxfp8.zig");
 const cuEventSync = if (qhn.build_options.enable_cuda) struct {
     extern "c" fn cuEventSynchronize(hEvent: qhn.cuda.CUevent) qhn.cuda.CUresult;
 }.cuEventSynchronize else struct {
-    fn stub(_: anytype) c_int { return 0; }
+    fn stub(_: anytype) c_int {
+        return 0;
+    }
 }.stub;
 
 pub const Precision = enum { bf16, mxfp8 };
@@ -165,7 +167,9 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     defer for (tgt_pbs) |pb| pb.free(gpa);
     var slot_ev: [2]qhn.cuda.CUevent = .{ null, null };
     for (&slot_ev) |*ev| qhn.cuda.checkCu(qhn.cuda.cuEventCreate(ev, qhn.cuda.CU_EVENT_DISABLE_TIMING), "ev_slot");
-    defer for (slot_ev) |ev| if (ev != null) { _ = qhn.cuda.cuEventDestroy_v2(ev); };
+    defer for (slot_ev) |ev| if (ev != null) {
+        _ = qhn.cuda.cuEventDestroy_v2(ev);
+    };
     var slot_busy: [2]bool = .{ false, false };
 
     const resets = try gpa.alloc(bool, cfg.B);

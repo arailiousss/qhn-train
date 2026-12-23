@@ -14,11 +14,14 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Enforce Zig LoC ceiling (<= 3500)
+      - name: Enforce canonical Zig formatting (zero line-packing)
+        run: zig fmt --check build.zig src
+
+      - name: Enforce Zig LoC ceiling (<= 4500)
         run: |
           loc=$(cat build.zig src/*.zig | wc -l)
-          echo "Zig LoC: $loc / 3500"
-          test "$loc" -le 3500
+          echo "Zig LoC: $loc / 4500"
+          test "$loc" -le 4500
 
       - name: Pure CPU build & unit tests (zero libc)
         run: zig build -Dcuda=false && zig build test -Dcuda=false --summary all

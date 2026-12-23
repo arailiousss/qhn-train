@@ -98,6 +98,7 @@ pub fn build(b: *std.Build) void {
 
         const emit_ptx = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-target", "nvptx64-cuda", "-mcpu", gpu_arch, "-O", "ReleaseFast", "-fno-emit-bin" });
         emit_ptx.addFileArg(b.path("src/mxfp8_kernels.zig"));
+        emit_ptx.addFileInput(b.path("src/ptx.zig"));
         const ptx_file = emit_ptx.addPrefixedOutputFileArg("-femit-asm=", "mxfp8.ptx");
 
         const run_ptxas = b.addSystemCommand(&.{ ptxas_path, b.fmt("-arch={s}", .{gpu_arch}), "-O3" });

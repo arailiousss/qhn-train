@@ -115,15 +115,28 @@ fn loadDevRegion(io: std.Io, file: std.Io.File, file_off: *u64, eng: *const qhn.
 pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []const u8, eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, opt: *const qhn.optim.MuonOptimizer, mx: ?*const mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, blender: *const corpus.CorpusBlender, total_bytes: u64, best_val_bpb: f64) !void {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     eng.sync();
-    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{qstate_path}); defer gpa.free(tmp);
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{qstate_path});
+    defer gpa.free(tmp);
     const file = try std.Io.Dir.cwd().createFile(io, tmp, .{ .truncate = true });
-    errdefer { file.close(io); std.Io.Dir.cwd().deleteFile(io, tmp) catch {}; }
+    errdefer {
+        file.close(io);
+        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    }
 
     const lay = mod.lay;
     const rtrl_mode: u32 = if (mxfp8.enabled and mx != null) 3 else if (mod.use_rtrl) 1 else 0;
     const hdr = QStateHeader{
-        .D = @intCast(lay.D), .L = @intCast(lay.L), .M = @intCast(lay.M), .B = B, .n_lanes = @intCast(blender.lanes.len),
-        .has_rtrl = rtrl_mode, .has_muon = 1, .opt_step = mod.opt_step, .total_bytes = total_bytes, .rng_state = blender.rng_state, .best_val_bpb = best_val_bpb,
+        .D = @intCast(lay.D),
+        .L = @intCast(lay.L),
+        .M = @intCast(lay.M),
+        .B = B,
+        .n_lanes = @intCast(blender.lanes.len),
+        .has_rtrl = rtrl_mode,
+        .has_muon = 1,
+        .opt_step = mod.opt_step,
+        .total_bytes = total_bytes,
+        .rng_state = blender.rng_state,
+        .best_val_bpb = best_val_bpb,
     };
     try file.writeStreamingAll(io, std.mem.asBytes(&hdr));
     try file.writeStreamingAll(io, std.mem.sliceAsBytes(blender.lanes));
@@ -248,7 +261,9 @@ pub const CheckpointRing = struct {
             }
         }
         std.mem.sort([]u8, self.paths.items, {}, struct {
-            fn lt(_: void, a: []u8, b: []u8) bool { return std.mem.order(u8, a, b) == .lt; }
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
         }.lt);
     }
 

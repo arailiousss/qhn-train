@@ -69,22 +69,37 @@ pub const ShardWriter = struct {
     }
 
     pub fn flush(self: *ShardWriter) !void {
-        if (self.bin_pos > 0) { try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]); self.bin_pos = 0; }
-        if (self.idx_pos > 0) { try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]); self.idx_pos = 0; }
+        if (self.bin_pos > 0) {
+            try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
+            self.bin_pos = 0;
+        }
+        if (self.idx_pos > 0) {
+            try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
+            self.idx_pos = 0;
+        }
     }
 
     fn writeBinBytes(self: *ShardWriter, data: []const u8) !void {
         if (data.len >= self.bin_buf.len) {
-            if (self.bin_pos > 0) { try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]); self.bin_pos = 0; }
+            if (self.bin_pos > 0) {
+                try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
+                self.bin_pos = 0;
+            }
             return self.bin_file.writeStreamingAll(self.io, data);
         }
-        if (self.bin_pos + data.len > self.bin_buf.len) { try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]); self.bin_pos = 0; }
+        if (self.bin_pos + data.len > self.bin_buf.len) {
+            try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
+            self.bin_pos = 0;
+        }
         @memcpy(self.bin_buf[self.bin_pos..][0..data.len], data);
         self.bin_pos += data.len;
     }
 
     fn writeIdxBytes(self: *ShardWriter, data: []const u8) !void {
-        if (self.idx_pos + data.len > self.idx_buf.len) { try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]); self.idx_pos = 0; }
+        if (self.idx_pos + data.len > self.idx_buf.len) {
+            try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
+            self.idx_pos = 0;
+        }
         @memcpy(self.idx_buf[self.idx_pos..][0..data.len], data);
         self.idx_pos += data.len;
     }
@@ -98,13 +113,25 @@ pub const ShardWriter = struct {
     pub fn pushDoc(self: *ShardWriter, raw: []const u8) !void {
         if (self.reached_limit) return;
         const doc = std.mem.trim(u8, raw, " \t\r\n");
-        if (doc.len < self.opts.min_bytes) { self.stats.docs_skipped_short += 1; return; }
-        if (!std.unicode.utf8ValidateSlice(doc)) { self.stats.docs_skipped_utf8 += 1; return; }
+        if (doc.len < self.opts.min_bytes) {
+            self.stats.docs_skipped_short += 1;
+            return;
+        }
+        if (!std.unicode.utf8ValidateSlice(doc)) {
+            self.stats.docs_skipped_utf8 += 1;
+            return;
+        }
         if (self.opts.dedup) {
             const gop = try self.seen.getOrPut(self.gpa, std.hash.Wyhash.hash(0x9e3779b97f4a7c15, doc));
-            if (gop.found_existing) { self.stats.docs_skipped_dup += 1; return; }
+            if (gop.found_existing) {
+                self.stats.docs_skipped_dup += 1;
+                return;
+            }
         }
-        if (self.opts.max_bytes > 0 and self.stats.bytes_written + doc.len > self.opts.max_bytes) { self.reached_limit = true; return; }
+        if (self.opts.max_bytes > 0 and self.stats.bytes_written + doc.len > self.opts.max_bytes) {
+            self.reached_limit = true;
+            return;
+        }
         try self.writeBinBytes(doc);
         self.stats.bytes_written += doc.len;
         self.stats.docs_written += 1;
@@ -161,7 +188,10 @@ pub fn decompressSnappy(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
             };
             pos += n_off;
             if (offset == 0 or offset > dst or dst + copy_len > out.len) return error.InvalidSnappy;
-            for (0..copy_len) |_| { out[dst] = out[dst - offset]; dst += 1; }
+            for (0..copy_len) |_| {
+                out[dst] = out[dst - offset];
+                dst += 1;
+            }
         }
     }
     if (dst != out.len) return error.InvalidSnappy;
@@ -215,7 +245,9 @@ const CompactReader = struct {
         const u = try self.readVarU64();
         return @bitCast((u >> 1) ^ (~(u & 1) +% 1));
     }
-    fn readVarI32(self: *CompactReader) !i32 { return @intCast(try self.readVarI64()); }
+    fn readVarI32(self: *CompactReader) !i32 {
+        return @intCast(try self.readVarI64());
+    }
     fn readBinary(self: *CompactReader) ![]const u8 {
         const len: usize = @intCast(try self.readVarU64());
         if (self.pos + len > self.data.len) return error.UnexpectedEof;
@@ -243,17 +275,29 @@ const CompactReader = struct {
             1, 2 => {},
             3 => _ = try self.readByte(),
             4, 5, 6 => _ = try self.readVarU64(),
-            7 => { if (self.pos + 8 > self.data.len) return error.UnexpectedEof; self.pos += 8; },
+            7 => {
+                if (self.pos + 8 > self.data.len) return error.UnexpectedEof;
+                self.pos += 8;
+            },
             8 => _ = try self.readBinary(),
-            9, 10 => { const lh = try self.readListHeader(); for (0..lh.len) |_| try self.skip(lh.elem_kind); },
+            9, 10 => {
+                const lh = try self.readListHeader();
+                for (0..lh.len) |_| try self.skip(lh.elem_kind);
+            },
             11 => {
                 const len: usize = @intCast(try self.readVarU64());
                 if (len > 0) {
                     const kv = try self.readByte();
-                    for (0..len) |_| { try self.skip(@intCast(kv >> 4)); try self.skip(@intCast(kv & 0x0f)); }
+                    for (0..len) |_| {
+                        try self.skip(@intCast(kv >> 4));
+                        try self.skip(@intCast(kv & 0x0f));
+                    }
                 }
             },
-            12 => { var lid: i16 = 0; while (try self.readFieldHeader(&lid)) |fh| try self.skip(fh.kind); },
+            12 => {
+                var lid: i16 = 0;
+                while (try self.readFieldHeader(&lid)) |fh| try self.skip(fh.kind);
+            },
             else => return error.InvalidThrift,
         }
     }
@@ -325,7 +369,10 @@ fn readBitPacked(data: []const u8, base: usize, bit_pos: usize, bw: usize, mask:
 fn decodeRleBitPacked(gpa: std.mem.Allocator, data: []const u8, bit_width: u6, count: usize) ![]u32 {
     const out = try gpa.alloc(u32, count);
     errdefer gpa.free(out);
-    if (bit_width == 0) { @memset(out, 0); return out; }
+    if (bit_width == 0) {
+        @memset(out, 0);
+        return out;
+    }
     var pos: usize = 0;
     var di: usize = 0;
     const bw: usize = bit_width;
@@ -355,7 +402,10 @@ fn decodeRleBitPacked(gpa: std.mem.Allocator, data: []const u8, bit_width: u6, c
             if (pos + nbytes > data.len) return error.InvalidParquetRle;
             var bp: usize = 0;
             for (0..n_groups * 8) |_| {
-                if (di < count) { out[di] = @intCast(readBitPacked(data, pos, bp, bw, mask)); di += 1; }
+                if (di < count) {
+                    out[di] = @intCast(readBitPacked(data, pos, bp, bw, mask));
+                    di += 1;
+                }
                 bp += bw;
             }
             pos += nbytes;
@@ -461,12 +511,18 @@ pub fn packParquet(sw: *ShardWriter, path: []const u8) !void {
             for (0..rgl.len) |_| {
                 var rglid: i16 = 0;
                 while (try fr.readFieldHeader(&rglid)) |rgf| {
-                    if (rgf.id != 1) { try fr.skip(rgf.kind); continue; }
+                    if (rgf.id != 1) {
+                        try fr.skip(rgf.kind);
+                        continue;
+                    }
                     const cl = try fr.readListHeader();
                     for (0..cl.len) |_| {
                         var clid: i16 = 0;
                         while (try fr.readFieldHeader(&clid)) |cf| {
-                            if (cf.id != 3) { try fr.skip(cf.kind); continue; }
+                            if (cf.id != 3) {
+                                try fr.skip(cf.kind);
+                                continue;
+                            }
                             var cm = ColChunkMeta{};
                             var mlid: i16 = 0;
                             while (try fr.readFieldHeader(&mlid)) |mf| switch (mf.id) {
@@ -542,7 +598,9 @@ pub fn packParquet(sw: *ShardWriter, path: []const u8) !void {
                         const defs = try decodeRleBitPacked(sw.gpa, val_owned.?[vp..][0..dlen], 1, ph.num_values);
                         defer sw.gpa.free(defs);
                         n_present = 0;
-                        for (defs) |dv| if (dv == max_def_level) { n_present += 1; };
+                        for (defs) |dv| if (dv == max_def_level) {
+                            n_present += 1;
+                        };
                         vp += dlen;
                     }
                     val_slice = val_owned.?[vp..];
@@ -689,7 +747,10 @@ pub fn packFile(sw: *ShardWriter, path: []const u8) !void {
             }
         } else {
             var it = std.mem.splitSequence(u8, all, "\n\n");
-            while (it.next()) |chunk| { try sw.pushDoc(chunk); if (sw.reached_limit) break; }
+            while (it.next()) |chunk| {
+                try sw.pushDoc(chunk);
+                if (sw.reached_limit) break;
+            }
         }
     }
 }
