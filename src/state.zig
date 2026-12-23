@@ -43,6 +43,39 @@ pub fn atomicSaveWeights(
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io);
 }
 
+/// Atomically updates `dst_path` as a hardlink to `src_path` (`0` bytes copied; survives `src_path` pruning).
+pub fn atomicHardLink(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, dst_path: []const u8) !void {
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.lnk", .{dst_path});
+    defer gpa.free(tmp);
+    std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    try std.Io.Dir.cwd().hardLink(src_path, std.Io.Dir.cwd(), tmp, io, .{});
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), dst_path, io);
+}
+
+pub const PinnedBuf = struct {
+    slice: []u8,
+    pinned: bool,
+
+    pub fn alloc(gpa: std.mem.Allocator, len: usize) !PinnedBuf {
+        if (comptime qhn.build_options.enable_cuda) {
+            var raw: ?*anyopaque = null;
+            if (qhn.cuda.cuMemAllocHost_v2(&raw, len) == 0 and raw != null) {
+                return .{ .slice = @as([*]u8, @ptrCast(raw.?))[0..len], .pinned = true };
+            }
+        }
+        return .{ .slice = try gpa.alloc(u8, len), .pinned = false };
+    }
+
+    pub fn free(self: PinnedBuf, gpa: std.mem.Allocator) void {
+        if (self.pinned) {
+            if (comptime qhn.build_options.enable_cuda) _ = qhn.cuda.cuMemFreeHost(self.slice.ptr);
+        } else {
+            gpa.free(self.slice);
+        }
+    }
+};
+
 pub fn readQStateHeader(io: std.Io, path: []const u8) !QStateHeader {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -144,8 +177,9 @@ pub fn saveContinualState(
     try file.writeStreamingAll(io, std.mem.asBytes(&hdr));
     try file.writeStreamingAll(io, std.mem.sliceAsBytes(blender.lanes));
 
-    const stage = try gpa.alloc(u8, STAGE_BYTES);
-    defer gpa.free(stage);
+    const pbuf = try PinnedBuf.alloc(gpa, STAGE_BYTES);
+    defer pbuf.free(gpa);
+    const stage = pbuf.slice;
 
     const b_u: usize = B;
     try dumpDevRegion(io, file, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
@@ -217,8 +251,9 @@ pub fn loadContinualState(
     blender.rng_state = hdr.rng_state;
     mod.opt_step = hdr.opt_step;
 
-    const stage = try gpa.alloc(u8, STAGE_BYTES);
-    defer gpa.free(stage);
+    const pbuf = try PinnedBuf.alloc(gpa, STAGE_BYTES);
+    defer pbuf.free(gpa);
+    const stage = pbuf.slice;
 
     const b_u: usize = B;
     try loadDevRegion(io, file, &off, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
@@ -258,6 +293,21 @@ pub const CheckpointRing = struct {
     pub fn deinit(self: *CheckpointRing) void {
         for (self.paths.items) |p| self.gpa.free(p);
         self.paths.deinit(self.gpa);
+    }
+
+    pub fn seedFromDir(self: *CheckpointRing, io: std.Io, out_dir: []const u8) !void {
+        if (self.keep_last == 0) return;
+        var dir = std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |ent| {
+            if (ent.kind == .file and std.mem.startsWith(u8, ent.name, "step_") and std.mem.endsWith(u8, ent.name, ".safetensors")) {
+                try self.paths.append(self.gpa, try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ out_dir, ent.name }));
+            }
+        }
+        std.mem.sort([]u8, self.paths.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool { return std.mem.order(u8, a, b) == .lt; }
+        }.lt);
     }
 
     pub fn recordAndPrune(self: *CheckpointRing, io: std.Io, ckpt_path: []const u8) !void {

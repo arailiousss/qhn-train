@@ -130,11 +130,21 @@ fn randUnit(state: *u64) f64 {
     return @as(f64, @floatFromInt(splitMix64(state) >> 11)) * (1.0 / 9007199254740992.0);
 }
 
+const READ_AHEAD: usize = 16384;
+
+const LaneCache = struct {
+    domain_idx: u32 = std.math.maxInt(u32),
+    base_off: u64 = 0,
+    len: usize = 0,
+    buf: [READ_AHEAD]u8 = undefined,
+};
+
 pub const CorpusBlender = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     domains: []DomainShard,
     lanes: []LaneCursor,
+    caches: []LaneCache,
     rng_state: u64,
     scratch: []u8,
     reset_on_doc: bool = true,
@@ -170,6 +180,9 @@ pub const CorpusBlender = struct {
 
         const lanes = try gpa.alloc(LaneCursor, B);
         errdefer gpa.free(lanes);
+        const caches = try gpa.alloc(LaneCache, B);
+        errdefer gpa.free(caches);
+        for (caches) |*c| c.* = .{};
         const scratch = try gpa.alloc(u8, max_kc + 2);
         errdefer gpa.free(scratch);
 
@@ -178,6 +191,7 @@ pub const CorpusBlender = struct {
             .io = io,
             .domains = domains,
             .lanes = lanes,
+            .caches = caches,
             .rng_state = if (seed == 0) 0x20260727 else seed,
             .scratch = scratch,
             .reset_on_doc = reset_on_doc,
@@ -190,7 +204,23 @@ pub const CorpusBlender = struct {
         for (self.domains) |*d| d.close(self.gpa, self.io);
         self.gpa.free(self.domains);
         self.gpa.free(self.lanes);
+        self.gpa.free(self.caches);
         self.gpa.free(self.scratch);
+    }
+
+    fn readCached(self: *CorpusBlender, lane_i: usize, dom_i: u32, file_off: u64, dst: []u8) !usize {
+        const dom = &self.domains[dom_i];
+        if (dst.len >= READ_AHEAD) return dom.bin_file.readPositionalAll(self.io, dst, file_off);
+        var lc = &self.caches[lane_i];
+        if (lc.domain_idx != dom_i or file_off < lc.base_off or file_off + dst.len > lc.base_off + lc.len) {
+            lc.domain_idx = dom_i;
+            lc.base_off = file_off;
+            lc.len = try dom.bin_file.readPositionalAll(self.io, &lc.buf, file_off);
+        }
+        const rel: usize = @intCast(file_off - lc.base_off);
+        const avail = if (rel < lc.len) @min(dst.len, lc.len - rel) else 0;
+        if (avail > 0) @memcpy(dst[0..avail], lc.buf[rel..][0..avail]);
+        return avail;
     }
 
     fn pickDomain(self: *CorpusBlender) u32 {
@@ -259,11 +289,10 @@ pub const CorpusBlender = struct {
             }
 
             if (self.reset_on_doc) {
-                const dom = &self.domains[lc.domain_idx % self.domains.len];
-                const span = try dom.docSpan(self.io, lc.doc_idx);
+                const dom_i: u32 = lc.domain_idx % @as(u32, @intCast(self.domains.len));
+                const span = try self.domains[dom_i].docSpan(self.io, lc.doc_idx);
                 const avail: usize = @intCast(@min(@as(u64, KC), span.len - 1 - lc.byte_off));
-                const n_read = avail + 1;
-                const got = try dom.bin_file.readPositionalAll(self.io, self.scratch[0..n_read], span.start + lc.byte_off);
+                const got = try self.readCached(bi, dom_i, span.start + lc.byte_off, self.scratch[0 .. avail + 1]);
                 const valid = if (got > 1) got - 1 else 0;
                 for (0..K) |ki| {
                     const dst = ki * tile_T + bi * C;
@@ -290,11 +319,11 @@ pub const CorpusBlender = struct {
                         try self.assignFreshDoc(bi, false);
                         continue;
                     }
-                    const dom = &self.domains[lc.domain_idx % self.domains.len];
-                    const span = try dom.docSpan(self.io, lc.doc_idx);
+                    const dom_i: u32 = lc.domain_idx % @as(u32, @intCast(self.domains.len));
+                    const span = try self.domains[dom_i].docSpan(self.io, lc.doc_idx);
                     const need = (KC + 1) - filled;
                     const take: usize = @intCast(@min(@as(u64, need), span.len - lc.byte_off));
-                    const got = try dom.bin_file.readPositionalAll(self.io, self.scratch[filled..][0..take], span.start + lc.byte_off);
+                    const got = try self.readCached(bi, dom_i, span.start + lc.byte_off, self.scratch[filled..][0..take]);
                     if (got == 0) {
                         lc.byte_off = lc.doc_len;
                         continue;

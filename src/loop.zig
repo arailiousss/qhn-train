@@ -15,6 +15,12 @@ const state = @import("state.zig");
 const eval = @import("eval.zig");
 const mxfp8 = @import("mxfp8.zig");
 
+const cuEventSync = if (qhn.build_options.enable_cuda) struct {
+    extern "c" fn cuEventSynchronize(hEvent: qhn.cuda.CUevent) qhn.cuda.CUresult;
+}.cuEventSynchronize else struct {
+    fn stub(_: anytype) c_int { return 0; }
+}.stub;
+
 pub const Precision = enum { bf16, mxfp8 };
 
 var stop_requested = std.atomic.Value(bool).init(false);
@@ -153,10 +159,15 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
         }
     }
 
-    const seq = try gpa.alloc(i16, T);
-    defer gpa.free(seq);
-    const tgt = try gpa.alloc(i32, T);
-    defer gpa.free(tgt);
+    const seq_pbs: [2]state.PinnedBuf = .{ try state.PinnedBuf.alloc(gpa, T * @sizeOf(i16)), try state.PinnedBuf.alloc(gpa, T * @sizeOf(i16)) };
+    defer for (seq_pbs) |pb| pb.free(gpa);
+    const tgt_pbs: [2]state.PinnedBuf = .{ try state.PinnedBuf.alloc(gpa, T * @sizeOf(i32)), try state.PinnedBuf.alloc(gpa, T * @sizeOf(i32)) };
+    defer for (tgt_pbs) |pb| pb.free(gpa);
+    var slot_ev: [2]qhn.cuda.CUevent = .{ null, null };
+    for (&slot_ev) |*ev| qhn.cuda.checkCu(qhn.cuda.cuEventCreate(ev, qhn.cuda.CU_EVENT_DISABLE_TIMING), "ev_slot");
+    defer for (slot_ev) |ev| if (ev != null) { _ = qhn.cuda.cuEventDestroy_v2(ev); };
+    var slot_busy: [2]bool = .{ false, false };
+
     const resets = try gpa.alloc(bool, cfg.B);
     defer gpa.free(resets);
     const val_res = if (val_specs) |vs| try gpa.alloc(eval.EvalResult, vs.len) else null;
@@ -164,6 +175,7 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
 
     var ring = state.CheckpointRing.init(gpa, cfg.keep_last);
     defer ring.deinit();
+    try ring.seedFromDir(io, cfg.out_dir);
 
     installSignalHandlers();
 
@@ -172,6 +184,7 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     var t_prev = t_start;
     var bytes_since_log: u64 = 0;
     var steps_done: u64 = 0;
+    var last_saved_step: u64 = mod.opt_step;
 
     std.debug.print("[qhn-train] start {s} ({d}xL{d}xM{d}, {d} params, {s}) | B={d} C={d} K={d} | lr={e:.2} wd={d:.3} | domains={d} | out={s}\n", .{
         load_path, m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, @tagName(cfg.precision), cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, blender.domains.len, cfg.out_dir,
@@ -184,6 +197,11 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
         }
         if (cfg.steps > 0 and steps_done >= cfg.steps) break;
         if (cfg.max_bytes > 0 and total_bytes >= cfg.max_bytes) break;
+
+        const slot: usize = @intCast(steps_done & 1);
+        if (slot_busy[slot]) qhn.cuda.checkCu(cuEventSync(slot_ev[slot]), "ev_slot_sync");
+        const seq: []i16 = @as([*]i16, @ptrCast(@alignCast(seq_pbs[slot].slice.ptr)))[0..T];
+        const tgt: []i32 = @as([*]i32, @ptrCast(@alignCast(tgt_pbs[slot].slice.ptr)))[0..T];
 
         const step_bytes = try blender.fillStepTiles(cfg.B, cfg.C, cfg.K, seq, tgt, resets);
         for (resets, 0..) |do_rst, bi| {
@@ -209,6 +227,8 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
             if (comptime mxfp8.enabled) break :blk mx_opt.?.stepBatchTiles(&eng, &mod, &opt, seq, tgt, d_bst, cfg.B, cfg.C, cfg.K, mcfg, want_log);
             unreachable;
         } else opt.stepBatchTiles(&eng, &mod, seq, tgt, d_bst, cfg.B, cfg.C, cfg.K, mcfg, want_log);
+        qhn.cuda.checkCu(qhn.cuda.cuEventRecord(slot_ev[slot], eng.stream), "ev_slot_rec");
+        slot_busy[slot] = true;
 
         if (want_log) {
             const now = std.Io.Clock.awake.now(io).nanoseconds;
@@ -256,17 +276,20 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
             defer gpa.free(step_qs);
             try state.atomicSaveWeights(gpa, io, step_ckpt, m.lay, mod.opt_step, m.W);
             try state.saveContinualState(gpa, io, step_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
-            try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
-            try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+            try state.atomicHardLink(gpa, io, step_ckpt, latest_ckpt);
+            try state.atomicHardLink(gpa, io, step_qs, latest_qs);
             try ring.recordAndPrune(io, step_ckpt);
-            std.debug.print("[save] -> {s} (+ .qstate)\n", .{step_ckpt});
+            last_saved_step = mod.opt_step;
+            std.debug.print("[save] -> {s} (+ .qstate, hardlinked latest)\n", .{step_ckpt});
         }
     }
 
-    // Final atomic flush to `latest.safetensors` + `latest.qstate`
+    // Final atomic flush to `latest.safetensors` + `latest.qstate` (skipped if last step already saved)
     eng.sync();
-    mod.downloadWeights(&eng, m.W);
-    try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
-    try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+    if (mod.opt_step != last_saved_step) {
+        mod.downloadWeights(&eng, m.W);
+        try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
+        try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+    }
     std.debug.print("[qhn-train] saved final -> {s} (opt_step={d}, total_bytes={d})\n", .{ latest_ckpt, mod.opt_step, total_bytes });
 }

@@ -33,9 +33,9 @@ test "Pure-Zig JSONL packer + UTF-8 filter + Wyhash dedup + multi-domain CorpusB
         const f = try std.Io.Dir.cwd().createFile(io, jsonl_path, .{ .truncate = true });
         defer f.close(io);
         try f.writeStreamingAll(io,
-            \\{"text": "short"}
-            \\{"text": "Quaternion Householder networks operate natively over the non-commutative division ring H with exact Cayley contraction."}
-            \\{"text": "Quaternion Householder networks operate natively over the non-commutative division ring H with exact Cayley contraction."}
+            \\{"meta": {"url": "https://example.com", "tags": [1, 2, 3]}, "text": "short"}
+            \\{"id": 1, "nested": {"k": "v"}, "text": "Quaternion Householder networks operate natively over the non-commutative division ring H with exact Cayley contraction."}
+            \\{"text": "Quaternion Householder networks operate natively over the non-commutative division ring H with exact Cayley contraction.", "score": 0.99}
             \\{"text": "Second unique clean document with escaped\nnewlines and math: (1 - g^2)/(1 + g^2) <= 1 for all real g."}
             \\
         );
@@ -219,10 +219,18 @@ test "Atomic checkpoint save, Linear merge, and SLERP merge" {
     try eval.mergeSlerp(&a, &b, 0.5, &dst);
     try std.testing.expect(std.math.isFinite(dst.W[0]));
 
-    const ckpt_p = try std.fmt.allocPrint(gpa, "{s}/atomic.safetensors", .{dir_path});
+    const ckpt_p = try std.fmt.allocPrint(gpa, "{s}/step_00000042.safetensors", .{dir_path});
     defer gpa.free(ckpt_p);
+    const link_p = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_path});
+    defer gpa.free(link_p);
     try state.atomicSaveWeights(gpa, io, ckpt_p, dst.lay, 42, dst.W);
-    var loaded = try qhn.cpu.CpuModel.loadCkpt(gpa, io, ckpt_p, true);
+    try state.atomicHardLink(gpa, io, ckpt_p, link_p);
+    var ring = state.CheckpointRing.init(gpa, 1);
+    defer ring.deinit();
+    try ring.seedFromDir(io, dir_path);
+    try std.testing.expectEqual(@as(usize, 1), ring.paths.items.len);
+    std.Io.Dir.cwd().deleteFile(io, ckpt_p) catch {};
+    var loaded = try qhn.cpu.CpuModel.loadCkpt(gpa, io, link_p, true);
     defer loaded.deinit(gpa);
     try std.testing.expectEqual(@as(u64, 42), loaded.opt_step);
     try std.testing.expectEqualSlices(f32, dst.W, loaded.W);

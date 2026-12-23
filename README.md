@@ -3,7 +3,7 @@
 [![CI](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml/badge.svg)](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml)
 
 **Pure-Zig production continual pretraining & Blackwell `MXFP8` training harness for [`quaternion-householder-network`](https://github.com/arailiousss/quaternion-householder-network).**  
-Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core edits, and a hard **`<= 3,500` Zig LoC** complexity ceiling (currently **`3,477 / 3,500` LoC**).
+Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core edits, and a hard **`<= 3,500` Zig LoC** complexity ceiling (currently **`3,498 / 3,500` LoC**).
 
 ---
 
@@ -11,9 +11,10 @@ Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with ze
 
 - **Blackwell Native `MXFP8` Training Backend (`--precision mxfp8`, `sm_120a` / `sm_100a`):**
   - Combines `cuBLASLt` `VEC32_UE8M0` linear projections (`W_in`, `W_out`, `E`) with coalesced `32x32` shared-memory transpose quantization (`quant_mxfp8_bf16`, `23` regs, `0` spills) and `MXFP8` `Z_1D` RTRL (`rtrl_q1d_fused_update_mxfp8`, `135` regs, `0` spills), while reusing `qhn`'s exact `1D` Cayley, `2D` Compact WY (`BF16`), `2D` RTRL (`BF16`), and `Resolvent Muon` (`FP16` SYRK) unchanged.
-  - **Measured RTX 5090 (`T4`, `2048xL32xM256`, `516.8M` params, `B=32 C=128 K=8`, `ReleaseFast`):**
-    - Lossless `BF16`: `26.2 – 27.3 kB/s`, `9.1 GiB` `.qstate`
-    - Blackwell `MXFP8`: **`36.5 – 36.8 kB/s` (`+34.8%` steady-state speedup)**, **`6.2 GiB` `.qstate` (`-2.9 GiB` VRAM & disk)**, `0.00e0` exact `.qstate` save/resume parity.
+  - **Measured RTX 5090 (`T4`, `2048xL32xM256`, `516.8M` params, `C=128 K=8`, `ReleaseFast`):**
+    - Lossless `BF16` (`B=32`): `26.2 – 27.3 kB/s`, `9.1 GiB` `.qstate`
+    - Blackwell `MXFP8` (`B=32`): **`37.0 kB/s` (`+38.1%`)**, **`6.2 GiB` `.qstate` (`-2.9 GiB` VRAM & disk)**
+    - Blackwell `MXFP8` (`B=48`, unlocked by `-3.12 GB` `Z_1D` savings): **`38.4 kB/s` (`+43.3%` over `BF16 B=32`)**, `0.00e0` exact `.qstate` save/resume parity.
   - Auto-disables cleanly on pure CPU (`-Dcuda=false`) and Ampere (`-Dgpu-arch=sm_86`) builds with zero `cuBLASLt` dependency.
 - **Pure-Zig Streaming Corpus Packer (`qhn-train pack`):**
   - Natively reads **Apache Parquet** (`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`; `DATA_PAGE` v1/v2; `PLAIN`, `RLE_DICTIONARY`, `DELTA_LENGTH_BYTE_ARRAY`), **JSONL** (plain, `.gz`, `.zst`), and raw UTF-8 text — **zero Python, zero external libraries**.
@@ -52,7 +53,7 @@ zig build test
 
 ---
 
-## Architecture & LoC Budget (`3,477 / 3,500` LoC)
+## Architecture & LoC Budget (`3,498 / 3,500` LoC)
 
 | File | Responsibility |
 |---|---|

@@ -45,26 +45,15 @@ pub const ShardWriter = struct {
         defer gpa.free(bin_path);
         const idx_path = try std.fmt.allocPrint(gpa, "{s}.idx", .{out_prefix});
         defer gpa.free(idx_path);
-
         const bin_file = try std.Io.Dir.cwd().createFile(io, bin_path, .{ .truncate = true });
         errdefer bin_file.close(io);
         const idx_file = try std.Io.Dir.cwd().createFile(io, idx_path, .{ .truncate = true });
         errdefer idx_file.close(io);
-
         const bin_buf = try gpa.alloc(u8, 1024 * 1024);
         errdefer gpa.free(bin_buf);
         const idx_buf = try gpa.alloc(u8, 64 * 1024);
         errdefer gpa.free(idx_buf);
-
-        var self = ShardWriter{
-            .gpa = gpa,
-            .io = io,
-            .bin_file = bin_file,
-            .idx_file = idx_file,
-            .bin_buf = bin_buf,
-            .idx_buf = idx_buf,
-            .opts = opts,
-        };
+        var self = ShardWriter{ .gpa = gpa, .io = io, .bin_file = bin_file, .idx_file = idx_file, .bin_buf = bin_buf, .idx_buf = idx_buf, .opts = opts };
         try self.writeIdxBytes(&IDX_MAGIC);
         try self.writeIdxU64(0);
         return self;
@@ -80,38 +69,22 @@ pub const ShardWriter = struct {
     }
 
     pub fn flush(self: *ShardWriter) !void {
-        if (self.bin_pos > 0) {
-            try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
-            self.bin_pos = 0;
-        }
-        if (self.idx_pos > 0) {
-            try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
-            self.idx_pos = 0;
-        }
+        if (self.bin_pos > 0) { try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]); self.bin_pos = 0; }
+        if (self.idx_pos > 0) { try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]); self.idx_pos = 0; }
     }
 
     fn writeBinBytes(self: *ShardWriter, data: []const u8) !void {
         if (data.len >= self.bin_buf.len) {
-            if (self.bin_pos > 0) {
-                try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
-                self.bin_pos = 0;
-            }
-            try self.bin_file.writeStreamingAll(self.io, data);
-            return;
+            if (self.bin_pos > 0) { try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]); self.bin_pos = 0; }
+            return self.bin_file.writeStreamingAll(self.io, data);
         }
-        if (self.bin_pos + data.len > self.bin_buf.len) {
-            try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
-            self.bin_pos = 0;
-        }
+        if (self.bin_pos + data.len > self.bin_buf.len) { try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]); self.bin_pos = 0; }
         @memcpy(self.bin_buf[self.bin_pos..][0..data.len], data);
         self.bin_pos += data.len;
     }
 
     fn writeIdxBytes(self: *ShardWriter, data: []const u8) !void {
-        if (self.idx_pos + data.len > self.idx_buf.len) {
-            try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
-            self.idx_pos = 0;
-        }
+        if (self.idx_pos + data.len > self.idx_buf.len) { try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]); self.idx_pos = 0; }
         @memcpy(self.idx_buf[self.idx_pos..][0..data.len], data);
         self.idx_pos += data.len;
     }
@@ -125,33 +98,18 @@ pub const ShardWriter = struct {
     pub fn pushDoc(self: *ShardWriter, raw: []const u8) !void {
         if (self.reached_limit) return;
         const doc = std.mem.trim(u8, raw, " \t\r\n");
-        if (doc.len < self.opts.min_bytes) {
-            self.stats.docs_skipped_short += 1;
-            return;
-        }
-        if (!std.unicode.utf8ValidateSlice(doc)) {
-            self.stats.docs_skipped_utf8 += 1;
-            return;
-        }
+        if (doc.len < self.opts.min_bytes) { self.stats.docs_skipped_short += 1; return; }
+        if (!std.unicode.utf8ValidateSlice(doc)) { self.stats.docs_skipped_utf8 += 1; return; }
         if (self.opts.dedup) {
-            const h = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, doc);
-            const gop = try self.seen.getOrPut(self.gpa, h);
-            if (gop.found_existing) {
-                self.stats.docs_skipped_dup += 1;
-                return;
-            }
+            const gop = try self.seen.getOrPut(self.gpa, std.hash.Wyhash.hash(0x9e3779b97f4a7c15, doc));
+            if (gop.found_existing) { self.stats.docs_skipped_dup += 1; return; }
         }
-        if (self.opts.max_bytes > 0 and self.stats.bytes_written + doc.len > self.opts.max_bytes) {
-            self.reached_limit = true;
-            return;
-        }
+        if (self.opts.max_bytes > 0 and self.stats.bytes_written + doc.len > self.opts.max_bytes) { self.reached_limit = true; return; }
         try self.writeBinBytes(doc);
         self.stats.bytes_written += doc.len;
         self.stats.docs_written += 1;
         try self.writeIdxU64(self.stats.bytes_written);
-        if (self.opts.max_bytes > 0 and self.stats.bytes_written >= self.opts.max_bytes) {
-            self.reached_limit = true;
-        }
+        if (self.opts.max_bytes > 0 and self.stats.bytes_written >= self.opts.max_bytes) self.reached_limit = true;
     }
 };
 
@@ -193,29 +151,17 @@ pub fn decompressSnappy(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
             pos += lit_len;
             dst += lit_len;
         } else {
-            var copy_len: usize = 0;
-            var offset: usize = 0;
-            if (kind == 1) {
-                if (pos >= src.len) return error.InvalidSnappy;
-                copy_len = ((@as(usize, tag) >> 2) & 0x07) + 4;
-                offset = ((@as(usize, tag) & 0xe0) << 3) | @as(usize, src[pos]);
-                pos += 1;
-            } else if (kind == 2) {
-                if (pos + 2 > src.len) return error.InvalidSnappy;
-                copy_len = (@as(usize, tag) >> 2) + 1;
-                offset = std.mem.readInt(u16, src[pos..][0..2], .little);
-                pos += 2;
-            } else {
-                if (pos + 4 > src.len) return error.InvalidSnappy;
-                copy_len = (@as(usize, tag) >> 2) + 1;
-                offset = std.mem.readInt(u32, src[pos..][0..4], .little);
-                pos += 4;
-            }
+            const copy_len: usize = if (kind == 1) ((@as(usize, tag) >> 2) & 0x07) + 4 else (@as(usize, tag) >> 2) + 1;
+            const n_off: usize = if (kind == 1) 1 else if (kind == 2) 2 else 4;
+            if (pos + n_off > src.len) return error.InvalidSnappy;
+            const offset: usize = switch (kind) {
+                1 => ((@as(usize, tag) & 0xe0) << 3) | @as(usize, src[pos]),
+                2 => std.mem.readInt(u16, src[pos..][0..2], .little),
+                else => std.mem.readInt(u32, src[pos..][0..4], .little),
+            };
+            pos += n_off;
             if (offset == 0 or offset > dst or dst + copy_len > out.len) return error.InvalidSnappy;
-            for (0..copy_len) |_| {
-                out[dst] = out[dst - offset];
-                dst += 1;
-            }
+            for (0..copy_len) |_| { out[dst] = out[dst - offset]; dst += 1; }
         }
     }
     if (dst != out.len) return error.InvalidSnappy;
@@ -223,38 +169,26 @@ pub fn decompressSnappy(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
 }
 
 fn decompressCodec(gpa: std.mem.Allocator, codec: i32, src: []const u8, expected_len: usize) ![]u8 {
-    switch (codec) {
-        0 => { // UNCOMPRESSED
-            const out = try gpa.alloc(u8, src.len);
-            @memcpy(out, src);
-            return out;
-        },
-        1 => return decompressSnappy(gpa, src),
-        2 => { // GZIP
+    return switch (codec) {
+        0 => gpa.dupe(u8, src),
+        1 => decompressSnappy(gpa, src),
+        2, 6 => blk: {
             var out: std.Io.Writer.Allocating = .init(gpa);
             errdefer out.deinit();
             try out.ensureTotalCapacity(expected_len);
             var in: std.Io.Reader = .fixed(src);
-            var dec: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
-            _ = try dec.reader.streamRemaining(&out.writer);
-            return out.toOwnedSlice();
+            if (codec == 2) {
+                var dec: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
+                _ = try dec.reader.streamRemaining(&out.writer);
+            } else {
+                var dec: std.compress.zstd.Decompress = .init(&in, &.{}, .{});
+                _ = try dec.reader.streamRemaining(&out.writer);
+            }
+            break :blk out.toOwnedSlice();
         },
-        6 => { // ZSTD
-            var out: std.Io.Writer.Allocating = .init(gpa);
-            errdefer out.deinit();
-            try out.ensureTotalCapacity(expected_len);
-            var in: std.Io.Reader = .fixed(src);
-            var dec: std.compress.zstd.Decompress = .init(&in, &.{}, .{});
-            _ = try dec.reader.streamRemaining(&out.writer);
-            return out.toOwnedSlice();
-        },
-        else => return error.UnsupportedParquetCodec,
-    }
+        else => error.UnsupportedParquetCodec,
+    };
 }
-
-// ============================================================================
-// Thrift Compact Protocol & Parquet Reader (Columnar String Extraction)
-// ============================================================================
 
 const CompactReader = struct {
     data: []const u8,
@@ -266,7 +200,6 @@ const CompactReader = struct {
         self.pos += 1;
         return b;
     }
-
     fn readVarU64(self: *CompactReader) !u64 {
         var res: u64 = 0;
         var shift: u6 = 0;
@@ -278,16 +211,11 @@ const CompactReader = struct {
             shift += 7;
         }
     }
-
     fn readVarI64(self: *CompactReader) !i64 {
         const u = try self.readVarU64();
         return @bitCast((u >> 1) ^ (~(u & 1) +% 1));
     }
-
-    fn readVarI32(self: *CompactReader) !i32 {
-        return @intCast(try self.readVarI64());
-    }
-
+    fn readVarI32(self: *CompactReader) !i32 { return @intCast(try self.readVarI64()); }
     fn readBinary(self: *CompactReader) ![]const u8 {
         const len: usize = @intCast(try self.readVarU64());
         if (self.pos + len > self.data.len) return error.UnexpectedEof;
@@ -295,59 +223,37 @@ const CompactReader = struct {
         self.pos += len;
         return s;
     }
-
     const FieldHeader = struct { id: i16, kind: u4 };
-
     fn readFieldHeader(self: *CompactReader, last_id: *i16) !?FieldHeader {
         const b = try self.readByte();
         if (b == 0) return null;
         const delta: i16 = @intCast(b >> 4);
-        const kind: u4 = @intCast(b & 0x0f);
         const id: i16 = if (delta == 0) @intCast(try self.readVarI64()) else last_id.* + delta;
         last_id.* = id;
-        return .{ .id = id, .kind = kind };
+        return .{ .id = id, .kind = @intCast(b & 0x0f) };
     }
-
     const ListHeader = struct { elem_kind: u4, len: usize };
-
     fn readListHeader(self: *CompactReader) !ListHeader {
         const b = try self.readByte();
         const sz_nibble: usize = b >> 4;
-        const elem_kind: u4 = @intCast(b & 0x0f);
-        const len: usize = if (sz_nibble == 15) @intCast(try self.readVarU64()) else sz_nibble;
-        return .{ .elem_kind = elem_kind, .len = len };
+        return .{ .elem_kind = @intCast(b & 0x0f), .len = if (sz_nibble == 15) @intCast(try self.readVarU64()) else sz_nibble };
     }
-
     fn skip(self: *CompactReader, kind: u4) anyerror!void {
         switch (kind) {
             1, 2 => {},
             3 => _ = try self.readByte(),
             4, 5, 6 => _ = try self.readVarU64(),
-            7 => {
-                if (self.pos + 8 > self.data.len) return error.UnexpectedEof;
-                self.pos += 8;
-            },
+            7 => { if (self.pos + 8 > self.data.len) return error.UnexpectedEof; self.pos += 8; },
             8 => _ = try self.readBinary(),
-            9, 10 => {
-                const lh = try self.readListHeader();
-                for (0..lh.len) |_| try self.skip(lh.elem_kind);
-            },
+            9, 10 => { const lh = try self.readListHeader(); for (0..lh.len) |_| try self.skip(lh.elem_kind); },
             11 => {
                 const len: usize = @intCast(try self.readVarU64());
                 if (len > 0) {
                     const kv = try self.readByte();
-                    const kk: u4 = @intCast(kv >> 4);
-                    const vk: u4 = @intCast(kv & 0x0f);
-                    for (0..len) |_| {
-                        try self.skip(kk);
-                        try self.skip(vk);
-                    }
+                    for (0..len) |_| { try self.skip(@intCast(kv >> 4)); try self.skip(@intCast(kv & 0x0f)); }
                 }
             },
-            12 => {
-                var lid: i16 = 0;
-                while (try self.readFieldHeader(&lid)) |fh| try self.skip(fh.kind);
-            },
+            12 => { var lid: i16 = 0; while (try self.readFieldHeader(&lid)) |fh| try self.skip(fh.kind); },
             else => return error.InvalidThrift,
         }
     }
@@ -715,23 +621,41 @@ pub fn packParquet(sw: *ShardWriter, path: []const u8) !void {
     }
 }
 
-// ============================================================================
-// JSONL (Plain / .gz / .zst) & Raw Text Streaming Packer
-// ============================================================================
+// Zero-DOM streaming JSONL string-field extractor (`std.json.Scanner`).
+const JsonField = struct { slice: []const u8, owned: bool };
 
-fn extractJsonField(gpa: std.mem.Allocator, line: []const u8, field: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return null;
-    defer parsed.deinit();
-    const obj = switch (parsed.value) {
-        .object => |o| o,
-        else => return null,
-    };
-    const val = obj.get(field) orelse return null;
-    const s = switch (val) {
-        .string => |str| str,
-        else => return null,
-    };
-    return try gpa.dupe(u8, s);
+fn extractJsonField(gpa: std.mem.Allocator, line: []const u8, field: []const u8) !?JsonField {
+    var sc = std.json.Scanner.initCompleteInput(gpa, line);
+    defer sc.deinit();
+    if ((sc.next() catch return null) != .object_begin) return null;
+    while (true) {
+        const key_tok = sc.nextAlloc(gpa, .alloc_if_needed) catch return null;
+        const key_s, const key_owned = switch (key_tok) {
+            .object_end => return null,
+            .string => |s| .{ s, false },
+            .allocated_string => |s| .{ s, true },
+            else => return null,
+        };
+        const match = std.mem.eql(u8, key_s, field);
+        if (key_owned) gpa.free(key_s);
+        if (match) {
+            const val_tok = sc.nextAlloc(gpa, .alloc_if_needed) catch return null;
+            return switch (val_tok) {
+                .string => |s| .{ .slice = s, .owned = false },
+                .allocated_string => |s| .{ .slice = s, .owned = true },
+                else => null,
+            };
+        }
+        sc.skipValue() catch return null;
+    }
+}
+
+fn pushJsonLine(sw: *ShardWriter, line: []const u8) !void {
+    if (line.len == 0) return;
+    if (try extractJsonField(sw.gpa, line, sw.opts.column)) |jf| {
+        defer if (jf.owned) sw.gpa.free(jf.slice);
+        try sw.pushDoc(jf.slice);
+    }
 }
 
 fn packJsonlReader(sw: *ShardWriter, reader: *std.Io.Reader) !void {
@@ -741,23 +665,13 @@ fn packJsonlReader(sw: *ShardWriter, reader: *std.Io.Reader) !void {
         line_buf.clearRetainingCapacity();
         _ = reader.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
             error.EndOfStream => {
-                if (line_buf.written().len > 0) {
-                    if (try extractJsonField(sw.gpa, line_buf.written(), sw.opts.column)) |txt| {
-                        defer sw.gpa.free(txt);
-                        try sw.pushDoc(txt);
-                    }
-                }
+                try pushJsonLine(sw, line_buf.written());
                 break;
             },
             else => return err,
         };
-        _ = reader.takeByte() catch {}; // consume '\n'
-        const line = line_buf.written();
-        if (line.len == 0) continue;
-        if (try extractJsonField(sw.gpa, line, sw.opts.column)) |txt| {
-            defer sw.gpa.free(txt);
-            try sw.pushDoc(txt);
-        }
+        _ = reader.takeByte() catch {};
+        try pushJsonLine(sw, line_buf.written());
     }
 }
 
@@ -809,10 +723,7 @@ pub fn packFile(sw: *ShardWriter, path: []const u8) !void {
             }
         } else {
             var it = std.mem.splitSequence(u8, all, "\n\n");
-            while (it.next()) |chunk| {
-                try sw.pushDoc(chunk);
-                if (sw.reached_limit) break;
-            }
+            while (it.next()) |chunk| { try sw.pushDoc(chunk); if (sw.reached_limit) break; }
         }
     }
 }
