@@ -11,7 +11,7 @@ const Quat = ptx.Quat;
 var sm_tr_buf: [32 * 33]u16 align(128) addrspace(.shared) = undefined;
 var sm_rtrl1d_buf: [16512]u16 align(128) addrspace(.shared) = undefined;
 var sm_rtrl2d_grad_buf: [12288]u16 align(128) addrspace(.shared) = undefined;
-var sm_rtrl2d_fused: [12032]u32 align(128) addrspace(.shared) = undefined;
+var sm_rtrl2d_fused: [12288]u32 align(128) addrspace(.shared) = undefined;
 
 inline fn emitMxfp8Quad(
     v0: f32,
@@ -519,21 +519,23 @@ export fn rtrl_q2d_grad_mxfp8(
 
 inline fn rank8TermFwd(smA: u32, smB: u32, comptime t_id: u32, r0: u32, bn: u32, tid_g: u32, k_end: u32) [4]f32 {
     var acc = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
-    const a_t = t_id * 640;
-    const b_t = t_id * 320 + bn * 20;
-    const ar0 = a_t + r0 * 20;
-    const ar1 = ar0 + 8 * 20;
+    const a_t = t_id * 512;
+    const b_t = t_id * 256 + bn * 16;
+    const ar0 = a_t + r0 * 16;
+    const ar1 = ar0 + 8 * 16;
+    const sa0 = (r0 & 3) << 2;
+    const sb = (bn & 3) << 2;
     var k_blk: u32 = 0;
     while (k_blk < k_end) : (k_blk += 1) {
         const kp0 = k_blk * 8 + tid_g;
         const kp1 = kp0 + 4;
         const a: [4]u32 = .{
-            ptx.ldSharedU32(smA, ar0 + kp0),
-            ptx.ldSharedU32(smA, ar1 + kp0),
-            ptx.ldSharedU32(smA, ar0 + kp1),
-            ptx.ldSharedU32(smA, ar1 + kp1),
+            ptx.ldSharedU32(smA, ar0 + (kp0 ^ sa0)),
+            ptx.ldSharedU32(smA, ar1 + (kp0 ^ sa0)),
+            ptx.ldSharedU32(smA, ar0 + (kp1 ^ sa0)),
+            ptx.ldSharedU32(smA, ar1 + (kp1 ^ sa0)),
         };
-        ptx.mmaM16N8K16Bf16(&acc, a, ptx.ldSharedU32(smB, b_t + kp0), ptx.ldSharedU32(smB, b_t + kp1));
+        ptx.mmaM16N8K16Bf16(&acc, a, ptx.ldSharedU32(smB, b_t + (kp0 ^ sb)), ptx.ldSharedU32(smB, b_t + (kp1 ^ sb)));
     }
     return acc;
 }
@@ -546,27 +548,27 @@ inline fn loadRank8TinvFwd(smA: u32, Tinv_f32: [*]addrspace(.global) const f32, 
         const o0 = ti_base + @as(usize, i) * 32 + @as(usize, jp) * 2;
         const a0 = Quat{ .r = Tinv_f32[o0], .x = Tinv_f32[o0 + 1024], .y = Tinv_f32[o0 + 2048], .z = Tinv_f32[o0 + 3072] };
         const a1 = Quat{ .r = Tinv_f32[o0 + 1], .x = Tinv_f32[o0 + 1025], .y = Tinv_f32[o0 + 2049], .z = Tinv_f32[o0 + 3073] };
-        const dst_a = i * 20 + jp;
-        ptx.stSharedU32(smA, 0 * 640 + dst_a, ptx.packBf16x2(a0.r + a0.x, a1.r + a1.x));
-        ptx.stSharedU32(smA, 1 * 640 + dst_a, ptx.packBf16x2(a0.z - a0.y, a1.z - a1.y));
-        ptx.stSharedU32(smA, 2 * 640 + dst_a, ptx.packBf16x2(a0.r - a0.x, a1.r - a1.x));
-        ptx.stSharedU32(smA, 3 * 640 + dst_a, ptx.packBf16x2(a0.y + a0.z, a1.y + a1.z));
-        ptx.stSharedU32(smA, 4 * 640 + dst_a, ptx.packBf16x2(a0.x + a0.z, a1.x + a1.z));
-        ptx.stSharedU32(smA, 5 * 640 + dst_a, ptx.packBf16x2(a0.x - a0.z, a1.x - a1.z));
-        ptx.stSharedU32(smA, 6 * 640 + dst_a, ptx.packBf16x2(a0.r + a0.y, a1.r + a1.y));
-        ptx.stSharedU32(smA, 7 * 640 + dst_a, ptx.packBf16x2(a0.r - a0.y, a1.r - a1.y));
+        const dst_a = i * 16 + (jp ^ ((i & 3) << 2));
+        ptx.stSharedU32(smA, 0 * 512 + dst_a, ptx.packBf16x2(a0.r + a0.x, a1.r + a1.x));
+        ptx.stSharedU32(smA, 1 * 512 + dst_a, ptx.packBf16x2(a0.z - a0.y, a1.z - a1.y));
+        ptx.stSharedU32(smA, 2 * 512 + dst_a, ptx.packBf16x2(a0.r - a0.x, a1.r - a1.x));
+        ptx.stSharedU32(smA, 3 * 512 + dst_a, ptx.packBf16x2(a0.y + a0.z, a1.y + a1.z));
+        ptx.stSharedU32(smA, 4 * 512 + dst_a, ptx.packBf16x2(a0.x + a0.z, a1.x + a1.z));
+        ptx.stSharedU32(smA, 5 * 512 + dst_a, ptx.packBf16x2(a0.x - a0.z, a1.x - a1.z));
+        ptx.stSharedU32(smA, 6 * 512 + dst_a, ptx.packBf16x2(a0.r + a0.y, a1.r + a1.y));
+        ptx.stSharedU32(smA, 7 * 512 + dst_a, ptx.packBf16x2(a0.r - a0.y, a1.r - a1.y));
     }
 }
 
 inline fn packRank8B(smB: u32, dst_b: u32, q0: Quat, q1: Quat) void {
-    ptx.stSharedU32(smB, 0 * 320 + dst_b, ptx.packBf16x2(q0.r + q0.x, q1.r + q1.x));
-    ptx.stSharedU32(smB, 1 * 320 + dst_b, ptx.packBf16x2(q0.y - q0.z, q1.y - q1.z));
-    ptx.stSharedU32(smB, 2 * 320 + dst_b, ptx.packBf16x2(q0.y + q0.z, q1.y + q1.z));
-    ptx.stSharedU32(smB, 3 * 320 + dst_b, ptx.packBf16x2(q0.r - q0.x, q1.r - q1.x));
-    ptx.stSharedU32(smB, 4 * 320 + dst_b, ptx.packBf16x2(q0.x + q0.y, q1.x + q1.y));
-    ptx.stSharedU32(smB, 5 * 320 + dst_b, ptx.packBf16x2(q0.x - q0.y, q1.x - q1.y));
-    ptx.stSharedU32(smB, 6 * 320 + dst_b, ptx.packBf16x2(q0.r - q0.z, q1.r - q1.z));
-    ptx.stSharedU32(smB, 7 * 320 + dst_b, ptx.packBf16x2(q0.r + q0.z, q1.r + q1.z));
+    ptx.stSharedU32(smB, 0 * 256 + dst_b, ptx.packBf16x2(q0.r + q0.x, q1.r + q1.x));
+    ptx.stSharedU32(smB, 1 * 256 + dst_b, ptx.packBf16x2(q0.y - q0.z, q1.y - q1.z));
+    ptx.stSharedU32(smB, 2 * 256 + dst_b, ptx.packBf16x2(q0.y + q0.z, q1.y + q1.z));
+    ptx.stSharedU32(smB, 3 * 256 + dst_b, ptx.packBf16x2(q0.r - q0.x, q1.r - q1.x));
+    ptx.stSharedU32(smB, 4 * 256 + dst_b, ptx.packBf16x2(q0.x + q0.y, q1.x + q1.y));
+    ptx.stSharedU32(smB, 5 * 256 + dst_b, ptx.packBf16x2(q0.x - q0.y, q1.x - q1.y));
+    ptx.stSharedU32(smB, 6 * 256 + dst_b, ptx.packBf16x2(q0.r - q0.z, q1.r - q1.z));
+    ptx.stSharedU32(smB, 7 * 256 + dst_b, ptx.packBf16x2(q0.r + q0.z, q1.r + q1.z));
 }
 
 inline fn evalRank8Fwd(smA: u32, smB: u32, warp: u32, lane: u32) [4][4]f32 {
@@ -604,8 +606,8 @@ inline fn smSwzBf16(base: u32, row: u32, col: u32) u32 {
     return base + row * 128 + ((col >> 3) ^ (row & 7)) * 16 + (col & 7) * 2;
 }
 
-/// Chunk-fused SRAM-resident 2D RTRL advance over MXFP8 `Z_2D` (`M_h <= 32`):
-/// loads `Z_2D` once, loops all `n_ch` chunks (`AZ -> T^{-1} -> advance`) inside SRAM,
+/// Chunk-fused SRAM-resident 2D RTRL advance over MXFP8 `Z_2D` (`M_h <= 64`):
+/// loads `Z_2D` once into `48 KiB` static SRAM, sweeps all `n_ch` chunks (`AZ -> T^{-1} -> advance`),
 /// and quantizes/stores `Z_2D` once at tile exit (eliminating intermediate HBM bounces).
 export fn rtrl_q2d_chunk_fused_mxfp8(
     noalias A_init_f32: [*]addrspace(.global) const f32,
@@ -640,10 +642,9 @@ export fn rtrl_q2d_chunk_fused_mxfp8(
 
     const sm_root: u32 = ptx.smemPtrU32(&sm_rtrl2d_fused);
     const sm_z: u32 = sm_root;
-    const sm_w: u32 = sm_z + 8192;
+    const sm_w: u32 = sm_z + 16384;
     const sm_r8_A: u32 = sm_w + 8192;
-    const sm_r8_B: u32 = sm_r8_A + 20480;
-    const sm_gw: u32 = sm_r8_B + 10240;
+    const sm_r8_B: u32 = sm_r8_A + 16384;
 
     const b: u32 = bh % B;
     const d_u: u64 = D;
@@ -656,32 +657,37 @@ export fn rtrl_q2d_chunk_fused_mxfp8(
     // 1. Load MXFP8 `Z_2D[bh, 0..M_h, 0..4, d_blk..+32]` ONCE into swizzled `BF16` SRAM (`sm_z`).
     const zr: u32 = tid >> 2;
     const zc: u32 = tid & 3;
-    inline for (0..2) |h2| {
-        const sm_zh = sm_z + @as(u32, @intCast(h2)) * 4096;
-        if (zr < M_h) {
-            const q_idx: u64 = @as(u64, @intCast(h2)) * 2 + (zc >> 1);
-            const c_off: u64 = @as(u64, d_blk) + @as(u64, (zc & 1) * 16);
-            const raw = ptx.ldGlobalV4U32(z_bh_ptr + (@as(u64, zr) * 4 + q_idx) * d_u + c_off);
-            const s = ptx.ue8m0ToF32(z_sf_bh[@intCast((@as(u64, zr) * 4 + q_idx) * d_sf_u + @as(u64, d_blk >> 5))]);
-            inline for (0..2) |half| {
-                const w0 = raw[half * 2];
-                const w1 = raw[half * 2 + 1];
-                const p0 = ptx.unpackE4m3x2(@truncate(w0));
-                const p1 = ptx.unpackE4m3x2(@truncate(w0 >> 16));
-                const p2 = ptx.unpackE4m3x2(@truncate(w1));
-                const p3 = ptx.unpackE4m3x2(@truncate(w1 >> 16));
-                const xc: u32 = zc * 2 + @as(u32, @intCast(half));
-                ptx.stSharedV4U32(sm_zh + zr * 128 + (xc ^ (zr & 7)) * 16, .{
-                    ptx.packBf16x2(p0[0] * s, p0[1] * s),
-                    ptx.packBf16x2(p1[0] * s, p1[1] * s),
-                    ptx.packBf16x2(p2[0] * s, p2[1] * s),
-                    ptx.packBf16x2(p3[0] * s, p3[1] * s),
-                });
-            }
-        } else {
-            inline for (0..2) |half| {
-                const xc: u32 = zc * 2 + @as(u32, @intCast(half));
-                ptx.stSharedV4U32(sm_zh + zr * 128 + (xc ^ (zr & 7)) * 16, .{ 0, 0, 0, 0 });
+    var m_slab: u32 = 0;
+    while (m_slab < M_h) : (m_slab += 32) {
+        const sm_zs = sm_z + (m_slab >> 5) * 8192;
+        const m_g: u32 = m_slab + zr;
+        inline for (0..2) |h2| {
+            const sm_zh = sm_zs + @as(u32, @intCast(h2)) * 4096;
+            if (m_g < M_h) {
+                const q_idx: u64 = @as(u64, @intCast(h2)) * 2 + (zc >> 1);
+                const c_off: u64 = @as(u64, d_blk) + @as(u64, (zc & 1) * 16);
+                const raw = ptx.ldGlobalV4U32(z_bh_ptr + (@as(u64, m_g) * 4 + q_idx) * d_u + c_off);
+                const s = ptx.ue8m0ToF32(z_sf_bh[@intCast((@as(u64, m_g) * 4 + q_idx) * d_sf_u + @as(u64, d_blk >> 5))]);
+                inline for (0..2) |half| {
+                    const w0 = raw[half * 2];
+                    const w1 = raw[half * 2 + 1];
+                    const p0 = ptx.unpackE4m3x2(@truncate(w0));
+                    const p1 = ptx.unpackE4m3x2(@truncate(w0 >> 16));
+                    const p2 = ptx.unpackE4m3x2(@truncate(w1));
+                    const p3 = ptx.unpackE4m3x2(@truncate(w1 >> 16));
+                    const xc: u32 = zc * 2 + @as(u32, @intCast(half));
+                    ptx.stSharedV4U32(sm_zh + zr * 128 + (xc ^ (zr & 7)) * 16, .{
+                        ptx.packBf16x2(p0[0] * s, p0[1] * s),
+                        ptx.packBf16x2(p1[0] * s, p1[1] * s),
+                        ptx.packBf16x2(p2[0] * s, p2[1] * s),
+                        ptx.packBf16x2(p3[0] * s, p3[1] * s),
+                    });
+                }
+            } else {
+                inline for (0..2) |half| {
+                    const xc: u32 = zc * 2 + @as(u32, @intCast(half));
+                    ptx.stSharedV4U32(sm_zh + zr * 128 + (xc ^ (zr & 7)) * 16, .{ 0, 0, 0, 0 });
+                }
             }
         }
     }
@@ -694,50 +700,51 @@ export fn rtrl_q2d_chunk_fused_mxfp8(
         const ch_g: usize = @as(usize, bh) * @as(usize, n_ch) + @as(usize, ch_i);
         const a_base: usize = ch_g * 32 * @as(usize, M_h);
 
-        // 2a. `AZ = A_init[bh, ch_i] @ Z_2D` (`sm_z -> sm_w`)
-        var av_init: [4]u32 = .{ 0, 0, 0, 0 };
-        if (zr < M_h) {
-            inline for (0..4) |p| {
-                const t0: u32 = zc * 8 + @as(u32, @intCast(p)) * 2;
-                av_init[p] = ptx.packBf16x2(
-                    A_init_f32[a_base + @as(usize, t0) * @as(usize, M_h) + zr],
-                    A_init_f32[a_base + @as(usize, t0 + 1) * @as(usize, M_h) + zr],
-                );
+        // 2a. `AZ = sum_{m_slab} A_init[bh, ch_i, :, m_slab..+32] @ Z_2D[m_slab..+32]` (`sm_z -> sm_w`)
+        m_slab = 0;
+        while (m_slab < M_h) : (m_slab += 32) {
+            const sm_zs = sm_z + (m_slab >> 5) * 8192;
+            const m_g: u32 = m_slab + zr;
+            var av_init: [4]u32 = .{ 0, 0, 0, 0 };
+            if (m_g < M_h) {
+                inline for (0..4) |p| {
+                    const t0: u32 = zc * 8 + @as(u32, @intCast(p)) * 2;
+                    av_init[p] = ptx.packBf16x2(
+                        A_init_f32[a_base + @as(usize, t0) * @as(usize, M_h) + m_g],
+                        A_init_f32[a_base + @as(usize, t0 + 1) * @as(usize, M_h) + m_g],
+                    );
+                }
             }
-        }
-        ptx.stSharedV4U32(a_sm_off, av_init);
-        ptx.barSync();
+            ptx.stSharedV4U32(a_sm_off, av_init);
+            ptx.barSync();
 
-        inline for (0..2) |h2| {
-            var az: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
-            ptx.tileMma32x64Bf16(&az, sm_r8_B, sm_z + @as(u32, @intCast(h2)) * 4096, wm, wn, lane);
-            const sm_wh = sm_w + @as(u32, @intCast(h2)) * 4096;
-            inline for (0..4) |ns| {
-                const col = wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
-                ptx.stSharedU32Byte(smSwzBf16(sm_wh, r0, col), ptx.packBf16x2(az[ns][0], az[ns][1]));
-                ptx.stSharedU32Byte(smSwzBf16(sm_wh, r1, col), ptx.packBf16x2(az[ns][2], az[ns][3]));
+            inline for (0..2) |h2| {
+                var az: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
+                ptx.tileMma32x64Bf16(&az, sm_r8_B, sm_zs + @as(u32, @intCast(h2)) * 4096, wm, wn, lane);
+                const sm_wh = sm_w + @as(u32, @intCast(h2)) * 4096;
+                inline for (0..4) |ns| {
+                    const col = wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
+                    const sw0 = smSwzBf16(sm_wh, r0, col);
+                    const sw1 = smSwzBf16(sm_wh, r1, col);
+                    if (m_slab == 0) {
+                        ptx.stSharedU32Byte(sw0, ptx.packBf16x2(az[ns][0], az[ns][1]));
+                        ptx.stSharedU32Byte(sw1, ptx.packBf16x2(az[ns][2], az[ns][3]));
+                    } else {
+                        const prev0 = ptx.unpackBf16x2(ptx.ldSharedU32Byte(sw0));
+                        const prev1 = ptx.unpackBf16x2(ptx.ldSharedU32Byte(sw1));
+                        ptx.stSharedU32Byte(sw0, ptx.packBf16x2(prev0[0] + az[ns][0], prev0[1] + az[ns][1]));
+                        ptx.stSharedU32Byte(sw1, ptx.packBf16x2(prev1[0] + az[ns][2], prev1[1] + az[ns][3]));
+                    }
+                }
             }
+            ptx.barSync();
         }
-        ptx.barSync();
 
         // 2b. `W_rtrl = T^{-1}[bh, ch_i] * (gamma * Xn - beta * AZ)` (`sm_w -> sm_w` in-place)
         loadRank8TinvFwd(sm_r8_A, Tinv_f32, ch_g * 4096, tid);
-        if (tid < 32) {
-            const gw_off: usize = (@as(usize, bh) * @as(usize, C) + @as(usize, ch_i) * 32 + @as(usize, tid)) * 4;
-            const gw = ptx.ldQuat(gw_f32, gw_off);
-            const qm = ptx.quatCayleyMu(gw.r, gw.x, gw.y, gw.z);
-            const sb: u32 = tid * 8;
-            ptx.stSharedF32(sm_gw, sb + 0, qm.gamma.r);
-            ptx.stSharedF32(sm_gw, sb + 1, qm.gamma.x);
-            ptx.stSharedF32(sm_gw, sb + 2, qm.gamma.y);
-            ptx.stSharedF32(sm_gw, sb + 3, qm.gamma.z);
-            ptx.stSharedF32(sm_gw, sb + 4, 1.0 - qm.mu.r);
-            ptx.stSharedF32(sm_gw, sb + 5, -qm.mu.x);
-            ptx.stSharedF32(sm_gw, sb + 6, -qm.mu.y);
-            ptx.stSharedF32(sm_gw, sb + 7, -qm.mu.z);
-        }
         ptx.barSync();
 
+        const gw_ch_base: usize = (@as(usize, bh) * @as(usize, C) + @as(usize, ch_i) * 32) * 4;
         const xn_base: usize = (@as(usize, b) * @as(usize, C) + @as(usize, ch_i) * 32) * @as(usize, D);
         inline for (0..2) |tile| {
             const t_off: u32 = @as(u32, @intCast(tile)) * 16;
@@ -749,8 +756,10 @@ export fn rtrl_q2d_chunk_fused_mxfp8(
                 const col_g: u32 = d_blk + c_loc;
                 const t0: u32 = 2 * kp;
                 const t1: u32 = t0 + 1;
-                const g0 = t0 * 8;
-                const g1 = t1 * 8;
+                const gw0 = ptx.ldQuat(gw_f32, gw_ch_base + @as(usize, t0) * 4);
+                const gw1 = ptx.ldQuat(gw_f32, gw_ch_base + @as(usize, t1) * 4);
+                const qm0 = ptx.quatCayleyMu(gw0.r, gw0.x, gw0.y, gw0.z);
+                const qm1 = ptx.quatCayleyMu(gw1.r, gw1.x, gw1.y, gw1.z);
                 const x0 = ptx.bf16BitsToF32(Xn_bf16[xn_base + @as(usize, t0) * @as(usize, D) + col_g]);
                 const x1 = ptx.bf16BitsToF32(Xn_bf16[xn_base + @as(usize, t1) * @as(usize, D) + col_g]);
                 const az0 = Quat{
@@ -765,33 +774,23 @@ export fn rtrl_q2d_chunk_fused_mxfp8(
                     .y = ptx.bf16BitsToF32(ptx.ldSharedU16(smSwzBf16(sm_w + 4096, t1, c_loc))),
                     .z = ptx.bf16BitsToF32(ptx.ldSharedU16(smSwzBf16(sm_w + 4096, t1, 32 + c_loc))),
                 };
-                const b0 = Quat{
-                    .r = ptx.ldSharedF32(sm_gw, g0 + 4),
-                    .x = ptx.ldSharedF32(sm_gw, g0 + 5),
-                    .y = ptx.ldSharedF32(sm_gw, g0 + 6),
-                    .z = ptx.ldSharedF32(sm_gw, g0 + 7),
-                };
-                const b1 = Quat{
-                    .r = ptx.ldSharedF32(sm_gw, g1 + 4),
-                    .x = ptx.ldSharedF32(sm_gw, g1 + 5),
-                    .y = ptx.ldSharedF32(sm_gw, g1 + 6),
-                    .z = ptx.ldSharedF32(sm_gw, g1 + 7),
-                };
+                const b0 = Quat{ .r = 1.0 - qm0.mu.r, .x = -qm0.mu.x, .y = -qm0.mu.y, .z = -qm0.mu.z };
+                const b1 = Quat{ .r = 1.0 - qm1.mu.r, .x = -qm1.mu.x, .y = -qm1.mu.y, .z = -qm1.mu.z };
                 const ba0 = ptx.qMul(b0, az0);
                 const ba1 = ptx.qMul(b1, az1);
                 const q0 = Quat{
-                    .r = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g0 + 0), x0, -ba0.r),
-                    .x = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g0 + 1), x0, -ba0.x),
-                    .y = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g0 + 2), x0, -ba0.y),
-                    .z = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g0 + 3), x0, -ba0.z),
+                    .r = ptx.fmaF32(qm0.gamma.r, x0, -ba0.r),
+                    .x = ptx.fmaF32(qm0.gamma.x, x0, -ba0.x),
+                    .y = ptx.fmaF32(qm0.gamma.y, x0, -ba0.y),
+                    .z = ptx.fmaF32(qm0.gamma.z, x0, -ba0.z),
                 };
                 const q1 = Quat{
-                    .r = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g1 + 0), x1, -ba1.r),
-                    .x = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g1 + 1), x1, -ba1.x),
-                    .y = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g1 + 2), x1, -ba1.y),
-                    .z = ptx.fmaF32(ptx.ldSharedF32(sm_gw, g1 + 3), x1, -ba1.z),
+                    .r = ptx.fmaF32(qm1.gamma.r, x1, -ba1.r),
+                    .x = ptx.fmaF32(qm1.gamma.x, x1, -ba1.x),
+                    .y = ptx.fmaF32(qm1.gamma.y, x1, -ba1.y),
+                    .z = ptx.fmaF32(qm1.gamma.z, x1, -ba1.z),
                 };
-                packRank8B(sm_r8_B, nl * 20 + kp, q0, q1);
+                packRank8B(sm_r8_B, nl * 16 + (kp ^ ((nl & 3) << 2)), q0, q1);
             }
             ptx.barSync();
 
@@ -806,73 +805,82 @@ export fn rtrl_q2d_chunk_fused_mxfp8(
             ptx.barSync();
         }
 
-        // 2c. `Z_2D = G_end[bh, ch_i] * Z_2D + A_end[bh, ch_i]^T @ W_rtrl` (`sm_z` in-place)
+        // 2c. `Z_2D[m_slab..+32] = G_end * Z_2D + A_end^T @ W_rtrl` (`sm_z` in-place)
         const ge_base: usize = ch_g * @as(usize, M_h);
-        const g_end0: f32 = if (r0 < M_h) G_end_f32[ge_base + r0] else 0.0;
-        const g_end1: f32 = if (r1 < M_h) G_end_f32[ge_base + r1] else 0.0;
-        var av_end: [4]u32 = undefined;
-        inline for (0..4) |p| {
-            const m0: u32 = zc * 8 + @as(u32, @intCast(p)) * 2;
-            av_end[p] = ptx.packBf16x2(
-                if (m0 < M_h) A_end_f32[a_base + @as(usize, zr) * @as(usize, M_h) + m0] else 0.0,
-                if (m0 + 1 < M_h) A_end_f32[a_base + @as(usize, zr) * @as(usize, M_h) + m0 + 1] else 0.0,
-            );
-        }
-        ptx.stSharedV4U32(a_sm_off, av_end);
-        ptx.barSync();
-
-        inline for (0..2) |h2| {
-            var delta: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
-            ptx.tileMma32x64Bf16(&delta, sm_r8_B, sm_w + @as(u32, @intCast(h2)) * 4096, wm, wn, lane);
-            const sm_zh = sm_z + @as(u32, @intCast(h2)) * 4096;
-            inline for (0..4) |ns| {
-                const col = wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
-                const sz0 = smSwzBf16(sm_zh, r0, col);
-                const sz1 = smSwzBf16(sm_zh, r1, col);
-                const z0 = ptx.unpackBf16x2(ptx.ldSharedU32Byte(sz0));
-                const z1 = ptx.unpackBf16x2(ptx.ldSharedU32Byte(sz1));
-                ptx.stSharedU32Byte(sz0, ptx.packBf16x2(ptx.fmaF32(g_end0, z0[0], delta[ns][0]), ptx.fmaF32(g_end0, z0[1], delta[ns][1])));
-                ptx.stSharedU32Byte(sz1, ptx.packBf16x2(ptx.fmaF32(g_end1, z1[0], delta[ns][2]), ptx.fmaF32(g_end1, z1[1], delta[ns][3])));
+        m_slab = 0;
+        while (m_slab < M_h) : (m_slab += 32) {
+            const sm_zs = sm_z + (m_slab >> 5) * 8192;
+            const g_end0: f32 = if (m_slab + r0 < M_h) G_end_f32[ge_base + m_slab + r0] else 0.0;
+            const g_end1: f32 = if (m_slab + r1 < M_h) G_end_f32[ge_base + m_slab + r1] else 0.0;
+            var av_end: [4]u32 = undefined;
+            inline for (0..4) |p| {
+                const m0: u32 = m_slab + zc * 8 + @as(u32, @intCast(p)) * 2;
+                av_end[p] = ptx.packBf16x2(
+                    if (m0 < M_h) A_end_f32[a_base + @as(usize, zr) * @as(usize, M_h) + m0] else 0.0,
+                    if (m0 + 1 < M_h) A_end_f32[a_base + @as(usize, zr) * @as(usize, M_h) + m0 + 1] else 0.0,
+                );
             }
+            ptx.stSharedV4U32(a_sm_off, av_end);
+            ptx.barSync();
+
+            inline for (0..2) |h2| {
+                var delta: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
+                ptx.tileMma32x64Bf16(&delta, sm_r8_B, sm_w + @as(u32, @intCast(h2)) * 4096, wm, wn, lane);
+                const sm_zh = sm_zs + @as(u32, @intCast(h2)) * 4096;
+                inline for (0..4) |ns| {
+                    const col = wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
+                    const sz0 = smSwzBf16(sm_zh, r0, col);
+                    const sz1 = smSwzBf16(sm_zh, r1, col);
+                    const z0 = ptx.unpackBf16x2(ptx.ldSharedU32Byte(sz0));
+                    const z1 = ptx.unpackBf16x2(ptx.ldSharedU32Byte(sz1));
+                    ptx.stSharedU32Byte(sz0, ptx.packBf16x2(ptx.fmaF32(g_end0, z0[0], delta[ns][0]), ptx.fmaF32(g_end0, z0[1], delta[ns][1])));
+                    ptx.stSharedU32Byte(sz1, ptx.packBf16x2(ptx.fmaF32(g_end1, z1[0], delta[ns][2]), ptx.fmaF32(g_end1, z1[1], delta[ns][3])));
+                }
+            }
+            ptx.barSync();
         }
-        ptx.barSync();
     }
 
     // 3. Quantize & write MXFP8 `Z_2D[bh, 0..M_h, 0..4, d_blk..+32]` ONCE to HBM (coalesced via `sm_w`).
     const z_sm_off: u32 = sm_w + zr * 64 + (zc ^ ((zr >> 1) & 3)) * 16;
-    inline for (0..2) |h2| {
-        const sm_zh = sm_z + @as(u32, @intCast(h2)) * 4096;
-        const q_idx: u64 = @as(u64, @intCast(h2)) * 2 + (wn >> 5);
-        inline for (0..2) |half| {
-            const r_loc: u32 = if (half == 0) r0 else r1;
-            var zn: [4][2]f32 = undefined;
-            var mx: f32 = 0.0;
-            inline for (0..4) |ns| {
-                const col = wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
-                const zv = ptx.unpackBf16x2(ptx.ldSharedU32Byte(smSwzBf16(sm_zh, r_loc, col)));
-                zn[ns] = zv;
-                mx = @max(mx, @max(@abs(zv[0]), @abs(zv[1])));
+    m_slab = 0;
+    while (m_slab < M_h) : (m_slab += 32) {
+        const sm_zs = sm_z + (m_slab >> 5) * 8192;
+        const m_g: u32 = m_slab + zr;
+        inline for (0..2) |h2| {
+            const sm_zh = sm_zs + @as(u32, @intCast(h2)) * 4096;
+            const q_idx: u64 = @as(u64, @intCast(h2)) * 2 + (wn >> 5);
+            inline for (0..2) |half| {
+                const r_loc: u32 = if (half == 0) r0 else r1;
+                var zn: [4][2]f32 = undefined;
+                var mx: f32 = 0.0;
+                inline for (0..4) |ns| {
+                    const col = wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
+                    const zv = ptx.unpackBf16x2(ptx.ldSharedU32Byte(smSwzBf16(sm_zh, r_loc, col)));
+                    zn[ns] = zv;
+                    mx = @max(mx, @max(@abs(zv[0]), @abs(zv[1])));
+                }
+                mx = @max(mx, ptx.shflXorF32(mx, 1));
+                mx = @max(mx, ptx.shflXorF32(mx, 2));
+                const sf_new: u8 = if (mx > 1.0e-30) ptx.cvtUe8m0Rp(mx * (1.0 / 448.0)) else 0;
+                const inv_new = ptx.ue8m0ToInvF32(sf_new);
+                inline for (0..4) |ns| {
+                    ptx.stSharedU16(
+                        smZ2dOutAddr(sm_w, r_loc, (wn >> 1) + @as(u32, @intCast(ns)) * 4 + tid_g),
+                        ptx.packE4m3x2(zn[ns][0] * inv_new, zn[ns][1] * inv_new),
+                    );
+                }
+                if (tid_g == 0 and m_slab + r_loc < M_h) {
+                    z_sf_bh[@intCast((@as(u64, m_slab + r_loc) * 4 + q_idx) * d_sf_u + @as(u64, d_blk >> 5))] = sf_new;
+                }
             }
-            mx = @max(mx, ptx.shflXorF32(mx, 1));
-            mx = @max(mx, ptx.shflXorF32(mx, 2));
-            const sf_new: u8 = if (mx > 1.0e-30) ptx.cvtUe8m0Rp(mx * (1.0 / 448.0)) else 0;
-            const inv_new = ptx.ue8m0ToInvF32(sf_new);
-            inline for (0..4) |ns| {
-                ptx.stSharedU16(
-                    smZ2dOutAddr(sm_w, r_loc, (wn >> 1) + @as(u32, @intCast(ns)) * 4 + tid_g),
-                    ptx.packE4m3x2(zn[ns][0] * inv_new, zn[ns][1] * inv_new),
-                );
+            ptx.barSync();
+            if (m_g < M_h) {
+                const q_store: u64 = @as(u64, @intCast(h2)) * 2 + (zc >> 1);
+                const c_off: u64 = @as(u64, d_blk) + @as(u64, (zc & 1) * 16);
+                ptx.stGlobalV4U32(z_bh_ptr + (@as(u64, m_g) * 4 + q_store) * d_u + c_off, ptx.ldSharedV4U32(z_sm_off));
             }
-            if (tid_g == 0 and r_loc < M_h) {
-                z_sf_bh[@intCast((@as(u64, r_loc) * 4 + q_idx) * d_sf_u + @as(u64, d_blk >> 5))] = sf_new;
-            }
+            ptx.barSync();
         }
-        ptx.barSync();
-        if (zr < M_h) {
-            const q_store: u64 = @as(u64, @intCast(h2)) * 2 + (zc >> 1);
-            const c_off: u64 = @as(u64, d_blk) + @as(u64, (zc & 1) * 16);
-            ptx.stGlobalV4U32(z_bh_ptr + (@as(u64, zr) * 4 + q_store) * d_u + c_off, ptx.ldSharedV4U32(z_sm_off));
-        }
-        if (h2 == 0) ptx.barSync();
     }
 }

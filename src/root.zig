@@ -279,7 +279,7 @@ test "GPU Blackwell MXFP8 exact .qstate resume parity and BF16 step equivalence"
         try f.writeStreamingAll(io, &txt_buf);
     }
 
-    var base = try qhn.cpu.CpuModel.initRandom(gpa, 64, 4, 16, 123);
+    var base = try qhn.cpu.CpuModel.initRandom(gpa, 512, 4, 256, 123);
     defer base.deinit(gpa);
     const ckpt_p = try std.fmt.allocPrint(gpa, "{s}/base.safetensors", .{dir_path});
     defer gpa.free(ckpt_p);
@@ -291,10 +291,10 @@ test "GPU Blackwell MXFP8 exact .qstate resume parity and BF16 step equivalence"
     defer gpa.free(dir_mx_c);
     const dir_mx_s = try std.fmt.allocPrint(gpa, "{s}/mx_split", .{dir_path});
     defer gpa.free(dir_mx_s);
-    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_bf16, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .bf16 });
-    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_c, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
-    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
-    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8, .resume_latest = true });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_bf16, .steps = 4, .B = 2, .C = 64, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .bf16 });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_c, .steps = 4, .B = 2, .C = 64, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 64, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 64, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8, .resume_latest = true });
 
     const p_bf = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_bf16});
     defer gpa.free(p_bf);

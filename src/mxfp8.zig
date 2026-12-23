@@ -135,7 +135,7 @@ const BlackwellMxfp8Runner = struct {
     }
 
     pub fn init(eng: *gpu.GpuEngine, lay: ckpt.Layout, B: u32, C: u32) BlackwellMxfp8Runner {
-        std.debug.assert(lay.L <= MAX_LAYERS);
+        std.debug.assert(lay.L <= MAX_LAYERS and lay.mHead() <= 64);
         var self = BlackwellMxfp8Runner{ .lay = lay, .rtrl_b_cap = B };
         cu.checkCu(cu.cuModuleLoadData(&self.cmod, mxfp8_cubin.ptr), "cuModuleLoadData(mxfp8)");
         cu.checkCu(cu.cuModuleGetFunction(&self.k_quant, self.cmod, "quant_mxfp8_bf16"), "quant_mxfp8_bf16");
