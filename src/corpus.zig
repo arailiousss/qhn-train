@@ -57,15 +57,7 @@ pub const DomainShard = struct {
             } else |_| {}
         }
 
-        return .{
-            .name = try gpa.dupe(u8, spec.name),
-            .weight = spec.weight,
-            .cum_weight = 0.0,
-            .bin_file = bin_file,
-            .bin_size = bin_size,
-            .idx_file = idx_file,
-            .n_docs = n_docs,
-        };
+        return .{ .name = try gpa.dupe(u8, spec.name), .weight = spec.weight, .cum_weight = 0.0, .bin_file = bin_file, .bin_size = bin_size, .idx_file = idx_file, .n_docs = n_docs };
     }
 
     pub fn close(self: *DomainShard, gpa: std.mem.Allocator, io: std.Io) void {
@@ -149,52 +141,23 @@ pub const CorpusBlender = struct {
     scratch: []u8,
     reset_on_doc: bool = true,
 
-    pub fn init(
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        specs: []const DomainSpec,
-        B: u32,
-        seed: u64,
-        max_kc: usize,
-        reset_on_doc: bool,
-    ) !CorpusBlender {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, specs: []const DomainSpec, B: u32, seed: u64, max_kc: usize, reset_on_doc: bool) !CorpusBlender {
         const domains = try gpa.alloc(DomainShard, specs.len);
         var opened: usize = 0;
-        errdefer {
-            for (domains[0..opened]) |*d| d.close(gpa, io);
-            gpa.free(domains);
-        }
+        errdefer { for (domains[0..opened]) |*d| d.close(gpa, io); gpa.free(domains); }
         var total_w: f64 = 0.0;
-        for (specs, 0..) |sp, i| {
-            domains[i] = try DomainShard.open(gpa, io, sp);
-            opened += 1;
-            total_w += sp.weight;
-        }
+        for (specs, 0..) |sp, i| { domains[i] = try DomainShard.open(gpa, io, sp); opened += 1; total_w += sp.weight; }
         var acc: f64 = 0.0;
-        for (domains) |*d| {
-            d.weight /= total_w;
-            acc += d.weight;
-            d.cum_weight = acc;
-        }
+        for (domains) |*d| { d.weight /= total_w; acc += d.weight; d.cum_weight = acc; }
         domains[domains.len - 1].cum_weight = 1.0;
 
-        const lanes = try gpa.alloc(LaneCursor, B);
-        errdefer gpa.free(lanes);
-        const caches = try gpa.alloc(LaneCache, B);
-        errdefer gpa.free(caches);
+        const lanes = try gpa.alloc(LaneCursor, B); errdefer gpa.free(lanes);
+        const caches = try gpa.alloc(LaneCache, B); errdefer gpa.free(caches);
         for (caches) |*c| c.* = .{};
-        const scratch = try gpa.alloc(u8, max_kc + 2);
-        errdefer gpa.free(scratch);
-
+        const scratch = try gpa.alloc(u8, max_kc + 2); errdefer gpa.free(scratch);
         var self = CorpusBlender{
-            .gpa = gpa,
-            .io = io,
-            .domains = domains,
-            .lanes = lanes,
-            .caches = caches,
-            .rng_state = if (seed == 0) 0x20260727 else seed,
-            .scratch = scratch,
-            .reset_on_doc = reset_on_doc,
+            .gpa = gpa, .io = io, .domains = domains, .lanes = lanes, .caches = caches,
+            .rng_state = if (seed == 0) 0x20260727 else seed, .scratch = scratch, .reset_on_doc = reset_on_doc,
         };
         for (0..B) |bi| try self.assignFreshDoc(bi, true);
         return self;
@@ -202,10 +165,7 @@ pub const CorpusBlender = struct {
 
     pub fn deinit(self: *CorpusBlender) void {
         for (self.domains) |*d| d.close(self.gpa, self.io);
-        self.gpa.free(self.domains);
-        self.gpa.free(self.lanes);
-        self.gpa.free(self.caches);
-        self.gpa.free(self.scratch);
+        self.gpa.free(self.domains); self.gpa.free(self.lanes); self.gpa.free(self.caches); self.gpa.free(self.scratch);
     }
 
     fn readCached(self: *CorpusBlender, lane_i: usize, dom_i: u32, file_off: u64, dst: []u8) !usize {
@@ -237,27 +197,14 @@ pub const CorpusBlender = struct {
         const dom = &self.domains[di];
         if (dom.idx_file == null) {
             const stride = dom.bin_size / @max(@as(usize, 1), self.lanes.len);
-            self.lanes[lane_i] = .{
-                .domain_idx = di,
-                .doc_idx = 0,
-                .byte_off = if (stagger_single_doc) @as(u64, lane_i) * stride else 0,
-                .doc_len = dom.bin_size,
-            };
+            self.lanes[lane_i] = .{ .domain_idx = di, .doc_idx = 0, .byte_off = if (stagger_single_doc) @as(u64, lane_i) * stride else 0, .doc_len = dom.bin_size };
             return;
         }
         var attempt: usize = 0;
         while (attempt < 16) : (attempt += 1) {
             const doc_idx = splitMix64(&self.rng_state) % dom.n_docs;
             const span = try dom.docSpan(self.io, doc_idx);
-            if (span.len >= 2) {
-                self.lanes[lane_i] = .{
-                    .domain_idx = di,
-                    .doc_idx = doc_idx,
-                    .byte_off = 0,
-                    .doc_len = span.len,
-                };
-                return;
-            }
+            if (span.len >= 2) { self.lanes[lane_i] = .{ .domain_idx = di, .doc_idx = doc_idx, .byte_off = 0, .doc_len = span.len }; return; }
         }
         const span = try dom.docSpan(self.io, 0);
         self.lanes[lane_i] = .{ .domain_idx = di, .doc_idx = 0, .byte_off = 0, .doc_len = span.len };
@@ -265,16 +212,7 @@ pub const CorpusBlender = struct {
 
     /// Fills `[K, B, C]` `(seq, tgt)` tiles and sets `lane_resets[bi] = true` whenever a lane
     /// begins a new document (caller invokes `mod.resetLane` before stepping GPU).
-    /// Returns the number of active (non-masked) predicted bytes packed into this step.
-    pub fn fillStepTiles(
-        self: *CorpusBlender,
-        B: u32,
-        C: u32,
-        K: u32,
-        seq: []i16,
-        tgt: []i32,
-        lane_resets: []bool,
-    ) !u64 {
+    pub fn fillStepTiles(self: *CorpusBlender, B: u32, C: u32, K: u32, seq: []i16, tgt: []i32, lane_resets: []bool) !u64 {
         const tile_T: usize = @as(usize, B) * @as(usize, C);
         const KC: usize = @as(usize, K) * @as(usize, C);
         std.debug.assert(seq.len == tile_T * @as(usize, K) and tgt.len == seq.len and lane_resets.len == B);

@@ -96,6 +96,14 @@ inline fn mmaM16N8K16Bf16(d: *[4]f32, a: [4]u32, b0: u32, b1: u32) void {
 var sm_tr_buf: [32 * 33]u16 align(128) addrspace(.shared) = undefined;
 var sm_rtrl1d_buf: [7296]u16 align(128) addrspace(.shared) = undefined;
 
+inline fn emitMxfp8Quad(v0: f32, v1: f32, v2: f32, v3: f32, dst_ptr: u64, dst_sf: [*]addrspace(.global) u8, r_out: u32, kb: u32, n_tiles_k: u32, K_pad: u32, k_idx: u32, sub: u32) void {
+    const mx = grp8MaxF32(@max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3))));
+    const sf: u8 = if (mx > 1.0e-30) cvtUe8m0Rp(mx * (1.0 / 448.0)) else 127;
+    const inv_s = ue8m0ToInvF32(sf);
+    stGlobalU32(dst_ptr + @as(u64, r_out) * @as(u64, K_pad) + @as(u64, k_idx), packE4m3x4(v0 * inv_s, v1 * inv_s, v2 * inv_s, v3 * inv_s));
+    if (sub == 0) dst_sf[sfSwizzleOffset(r_out, kb, n_tiles_k)] = sf;
+}
+
 export fn quant_mxfp8_bf16(
     noalias src_bf16: [*]addrspace(.global) const u16,
     is_trans: u32,
@@ -105,16 +113,11 @@ export fn quant_mxfp8_bf16(
     K: u32,
     K_pad: u32,
 ) callconv(.nvptx_kernel) void {
-    const tid = tidX();
-    const kb = ctaidX();
-    const k_blocks = K_pad >> 5;
+    const tid = tidX(); const kb = ctaidX(); const k_blocks = K_pad >> 5;
     if (kb >= k_blocks) return;
     const n_tiles_k = (k_blocks + 3) >> 2;
-    const k_blk = kb << 5;
-    const r_loc = tid >> 3;
-    const sub = tid & 7;
-    const r_blk = ctaidY() * 32;
-    const r_out = r_blk + r_loc;
+    const k_blk = kb << 5; const r_loc = tid >> 3; const sub = tid & 7;
+    const r_blk = ctaidY() * 32; const r_out = r_blk + r_loc;
     const dst_ptr: u64 = @intFromPtr(dst_e4m3);
 
     if (is_trans == 0) {
@@ -123,26 +126,20 @@ export fn quant_mxfp8_bf16(
         var v0: f32 = 0.0; var v1: f32 = 0.0; var v2: f32 = 0.0; var v3: f32 = 0.0;
         if (k_idx < K) {
             const p = ldGlobalV2U32(@intFromPtr(src_bf16) + (@as(u64, r_out) * @as(u64, K) + @as(u64, k_idx)) * 2);
-            const a = unpackBf16x2(p[0]);
-            const b = unpackBf16x2(p[1]);
+            const a = unpackBf16x2(p[0]); const b = unpackBf16x2(p[1]);
             v0 = a[0]; v1 = a[1]; v2 = b[0]; v3 = b[1];
         }
-        const mx = grp8MaxF32(@max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3))));
-        const sf: u8 = if (mx > 1.0e-30) cvtUe8m0Rp(mx * (1.0 / 448.0)) else 127;
-        const inv_s = ue8m0ToInvF32(sf);
-        stGlobalU32(dst_ptr + @as(u64, r_out) * @as(u64, K_pad) + @as(u64, k_idx), packE4m3x4(v0 * inv_s, v1 * inv_s, v2 * inv_s, v3 * inv_s));
-        if (sub == 0) dst_sf[sfSwizzleOffset(r_out, kb, n_tiles_k)] = sf;
+        emitMxfp8Quad(v0, v1, v2, v3, dst_ptr, dst_sf, r_out, kb, n_tiles_k, K_pad, k_idx, sub);
     } else {
         const sm_tr = smemPtrU32(&sm_tr_buf);
-        const warp = tid >> 5;
-        const lane = tid & 31;
-        const col = r_blk + lane;
-        inline for (0..4) |s| {
-            const k_loc = warp * 4 + @as(u32, @intCast(s));
-            const kg = k_blk + k_loc;
-            const raw: u16 = if (kg < K and col < Rows) src_bf16[@as(usize, kg) * @as(usize, Rows) + @as(usize, col)] else 0;
-            stSharedU16(sm_tr + (k_loc * 33 + lane) * 2, raw);
+        var p0: u32 = 0; var p1: u32 = 0;
+        if (k_blk + r_loc < K and r_blk + sub * 4 < Rows) {
+            const raw = ldGlobalV2U32(@intFromPtr(src_bf16) + (@as(u64, k_blk + r_loc) * @as(u64, Rows) + @as(u64, r_blk + sub * 4)) * 2);
+            p0 = raw[0]; p1 = raw[1];
         }
+        const sm_w = sm_tr + (r_loc * 33 + sub * 4) * 2;
+        stSharedU16(sm_w, @truncate(p0)); stSharedU16(sm_w + 2, @truncate(p0 >> 16));
+        stSharedU16(sm_w + 4, @truncate(p1)); stSharedU16(sm_w + 6, @truncate(p1 >> 16));
         barSync();
         if (r_out < Rows) {
             const k0 = sub * 4;
@@ -150,12 +147,51 @@ export fn quant_mxfp8_bf16(
             const v1 = bf16BitsToF32(ldSharedU16(sm_tr + ((k0 + 1) * 33 + r_loc) * 2));
             const v2 = bf16BitsToF32(ldSharedU16(sm_tr + ((k0 + 2) * 33 + r_loc) * 2));
             const v3 = bf16BitsToF32(ldSharedU16(sm_tr + ((k0 + 3) * 33 + r_loc) * 2));
-            const mx = grp8MaxF32(@max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3))));
-            const sf: u8 = if (mx > 1.0e-30) cvtUe8m0Rp(mx * (1.0 / 448.0)) else 127;
-            const inv_s = ue8m0ToInvF32(sf);
-            stGlobalU32(dst_ptr + @as(u64, r_out) * @as(u64, K_pad) + @as(u64, k_blk + k0), packE4m3x4(v0 * inv_s, v1 * inv_s, v2 * inv_s, v3 * inv_s));
-            if (sub == 0) dst_sf[sfSwizzleOffset(r_out, kb, n_tiles_k)] = sf;
+            emitMxfp8Quad(v0, v1, v2, v3, dst_ptr, dst_sf, r_out, kb, n_tiles_k, K_pad, k_blk + k0, sub);
         }
+    }
+}
+
+/// Single-read dual-layout MXFP8 quantizer: emits both row-wise `N` (`[M, N_pad]`) and transposed `T` (`[N, M_pad]`).
+export fn quant_mxfp8_dual_bf16(
+    noalias src_bf16: [*]addrspace(.global) const u16,
+    noalias dst_n_e4: [*]addrspace(.global) u8,
+    noalias dst_n_sf: [*]addrspace(.global) u8,
+    noalias dst_t_e4: [*]addrspace(.global) u8,
+    noalias dst_t_sf: [*]addrspace(.global) u8,
+    M: u32,
+    N: u32,
+    M_pad: u32,
+    N_pad: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX(); const nb = ctaidX(); const mb = ctaidY();
+    const n_blocks = N_pad >> 5; const m_blocks = M_pad >> 5;
+    if (nb >= n_blocks or mb >= m_blocks) return;
+    const r_loc = tid >> 3; const sub = tid & 7;
+    const m_blk = mb << 5; const n_blk = nb << 5;
+    const m_idx = m_blk + r_loc; const n_idx = n_blk + sub * 4;
+    var p0: u32 = 0; var p1: u32 = 0;
+    if (m_idx < M and n_idx < N) {
+        const raw = ldGlobalV2U32(@intFromPtr(src_bf16) + (@as(u64, m_idx) * @as(u64, N) + @as(u64, n_idx)) * 2);
+        p0 = raw[0]; p1 = raw[1];
+    }
+    if (m_idx < M) {
+        const a = unpackBf16x2(p0); const b = unpackBf16x2(p1);
+        emitMxfp8Quad(a[0], a[1], b[0], b[1], @intFromPtr(dst_n_e4), dst_n_sf, m_idx, nb, (n_blocks + 3) >> 2, N_pad, n_idx, sub);
+    }
+    const sm_tr = smemPtrU32(&sm_tr_buf);
+    const sm_w = sm_tr + (r_loc * 33 + sub * 4) * 2;
+    stSharedU16(sm_w, @truncate(p0)); stSharedU16(sm_w + 2, @truncate(p0 >> 16));
+    stSharedU16(sm_w + 4, @truncate(p1)); stSharedU16(sm_w + 6, @truncate(p1 >> 16));
+    barSync();
+    const n_out = n_blk + r_loc;
+    if (n_out < N) {
+        const m0 = sub * 4;
+        const v0 = bf16BitsToF32(ldSharedU16(sm_tr + ((m0 + 0) * 33 + r_loc) * 2));
+        const v1 = bf16BitsToF32(ldSharedU16(sm_tr + ((m0 + 1) * 33 + r_loc) * 2));
+        const v2 = bf16BitsToF32(ldSharedU16(sm_tr + ((m0 + 2) * 33 + r_loc) * 2));
+        const v3 = bf16BitsToF32(ldSharedU16(sm_tr + ((m0 + 3) * 33 + r_loc) * 2));
+        emitMxfp8Quad(v0, v1, v2, v3, @intFromPtr(dst_t_e4), dst_t_sf, n_out, mb, (m_blocks + 3) >> 2, M_pad, m_blk + m0, sub);
     }
 }
 

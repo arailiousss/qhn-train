@@ -88,6 +88,7 @@ const BlackwellMxfp8Runner = struct {
 
     cmod: cu.CUmodule = null,
     k_quant: cu.CUfunction = null,
+    k_quant_dual: cu.CUfunction = null,
     k_rtrl1d: cu.CUfunction = null,
     k_rtrl2d_grad: cu.CUfunction = null,
     k_rtrl2d_az: cu.CUfunction = null,
@@ -98,8 +99,10 @@ const BlackwellMxfp8Runner = struct {
     ws_sz: usize = 32 * 1024 * 1024,
     d_buf_a: cu.CUdeviceptr = 0,
     d_buf_b: cu.CUdeviceptr = 0,
+    d_buf_c: cu.CUdeviceptr = 0,
     d_sf_a: cu.CUdeviceptr = 0,
     d_sf_b: cu.CUdeviceptr = 0,
+    d_sf_c: cu.CUdeviceptr = 0,
     d_w_pool: cu.CUdeviceptr = 0,
     d_wsf_pool: cu.CUdeviceptr = 0,
     w_e_n: WSlot = .{},
@@ -135,6 +138,7 @@ const BlackwellMxfp8Runner = struct {
         var self = BlackwellMxfp8Runner{ .lay = lay, .rtrl_b_cap = B };
         cu.checkCu(cu.cuModuleLoadData(&self.cmod, mxfp8_cubin.ptr), "cuModuleLoadData(mxfp8)");
         cu.checkCu(cu.cuModuleGetFunction(&self.k_quant, self.cmod, "quant_mxfp8_bf16"), "quant_mxfp8_bf16");
+        cu.checkCu(cu.cuModuleGetFunction(&self.k_quant_dual, self.cmod, "quant_mxfp8_dual_bf16"), "quant_mxfp8_dual_bf16");
         cu.checkCu(cu.cuModuleGetFunction(&self.k_rtrl1d, self.cmod, "rtrl_q1d_fused_update_mxfp8"), "rtrl_q1d_fused_update_mxfp8");
         cu.checkCu(cu.cuModuleGetFunction(&self.k_rtrl2d_grad, self.cmod, "rtrl_q2d_grad_mxfp8"), "rtrl_q2d_grad_mxfp8");
         cu.checkCu(cu.cuModuleGetFunction(&self.k_rtrl2d_az, self.cmod, "rtrl_q2d_az_mxfp8"), "rtrl_q2d_az_mxfp8");
@@ -153,10 +157,13 @@ const BlackwellMxfp8Runner = struct {
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_ws, self.ws_sz), "lt_ws");
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_buf_a, buf_sz), "lt_a");
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_buf_b, buf_sz), "lt_b");
+        cu.checkCu(cu.cuMemAlloc_v2(&self.d_buf_c, buf_sz), "lt_c");
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_sf_a, sf_sz), "lt_sfa");
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_sf_b, sf_sz), "lt_sfb");
+        cu.checkCu(cu.cuMemAlloc_v2(&self.d_sf_c, sf_sz), "lt_sfc");
         cu.checkCu(cu.cuMemsetD8Async(self.d_sf_a, 127, sf_sz, eng.stream), "lt_sfa_z");
         cu.checkCu(cu.cuMemsetD8Async(self.d_sf_b, 127, sf_sz, eng.stream), "lt_sfb_z");
+        cu.checkCu(cu.cuMemsetD8Async(self.d_sf_c, 127, sf_sz, eng.stream), "lt_sfc_z");
 
         // Pre-allocate once-per-step MXFP8 weight cache (`W_N` + `W_T`, sf initialized to 127).
         var w_off: usize = 0;
@@ -214,7 +221,7 @@ const BlackwellMxfp8Runner = struct {
         };
         if (self.pref != null) _ = cublasLtMatmulPreferenceDestroy(self.pref);
         if (self.lt != null) _ = cublasLtDestroy(self.lt);
-        for ([_]cu.CUdeviceptr{ self.d_ws, self.d_buf_a, self.d_buf_b, self.d_sf_a, self.d_sf_b, self.d_w_pool, self.d_wsf_pool, self.d_consts }) |p| {
+        for ([_]cu.CUdeviceptr{ self.d_ws, self.d_buf_a, self.d_buf_b, self.d_buf_c, self.d_sf_a, self.d_sf_b, self.d_sf_c, self.d_w_pool, self.d_wsf_pool, self.d_consts }) |p| {
             if (p != 0) _ = cu.cuMemFree_v2(p);
         }
     }
@@ -276,20 +283,17 @@ const BlackwellMxfp8Runner = struct {
         cu.launch(self.k_quant, .{ k_pad >> 5, (rows + 31) / 32, 1 }, 256, eng.stream, .{ src, is_tr, dst_e4, dst_sf, rows, k, k_pad }, "q_mxfp8");
     }
 
+    inline fn quantDual(self: *const BlackwellMxfp8Runner, eng: *const gpu.GpuEngine, src: cu.CUdeviceptr, dst_n: WSlot, dst_t: WSlot, m: u32, n: u32) void {
+        const mp: u32 = (m + 31) & ~@as(u32, 31); const np: u32 = (n + 31) & ~@as(u32, 31);
+        cu.launch(self.k_quant_dual, .{ np >> 5, mp >> 5, 1 }, 256, eng.stream, .{ src, dst_n.e4, dst_n.sf, dst_t.e4, dst_t.sf, m, n, mp, np }, "q_dual");
+    }
+
     fn quantizeWeightsOnce(self: *const BlackwellMxfp8Runner, eng: *const gpu.GpuEngine, mod: *const gpu.GpuModel) void {
-        const lay = mod.lay;
-        const D: u32 = @intCast(lay.D);
-        const d_e = ptrOff(mod.d_W_bf16, lay.offE(), 2);
-        self.quantMat(eng, d_e, 0, self.w_e_n.e4, self.w_e_n.sf, 256, D);
-        self.quantMat(eng, d_e, 1, self.w_e_t.e4, self.w_e_t.sf, D, 256);
+        const lay = mod.lay; const D: u32 = @intCast(lay.D);
+        self.quantDual(eng, ptrOff(mod.d_W_bf16, lay.offE(), 2), self.w_e_n, self.w_e_t, 256, D);
         for (0..lay.L) |l| {
-            const rows: u32 = @intCast(lay.wInRows(l));
-            const d_wi = ptrOff(mod.d_W_bf16, lay.offWIn(l), 2);
-            const d_wo = ptrOff(mod.d_W_bf16, lay.offWOut(l), 2);
-            self.quantMat(eng, d_wi, 0, self.w_in_n[l].e4, self.w_in_n[l].sf, rows, D);
-            self.quantMat(eng, d_wi, 1, self.w_in_t[l].e4, self.w_in_t[l].sf, D, rows);
-            self.quantMat(eng, d_wo, 0, self.w_out_n[l].e4, self.w_out_n[l].sf, D, D);
-            self.quantMat(eng, d_wo, 1, self.w_out_t[l].e4, self.w_out_t[l].sf, D, D);
+            self.quantDual(eng, ptrOff(mod.d_W_bf16, lay.offWIn(l), 2), self.w_in_n[l], self.w_in_t[l], @intCast(lay.wInRows(l)), D);
+            self.quantDual(eng, ptrOff(mod.d_W_bf16, lay.offWOut(l), 2), self.w_out_n[l], self.w_out_t[l], D, D);
         }
     }
 
@@ -304,11 +308,14 @@ const BlackwellMxfp8Runner = struct {
         cu.checkCu(cublasLtMatmul(self.lt, entry.desc, @ptrFromInt(@as(usize, @intCast(d_al))), d_b_e4, entry.lA, d_a_e4, entry.lB, @ptrFromInt(@as(usize, @intCast(d_be))), d_C, entry.lC, d_C, entry.lC, &entry.algo, self.d_ws, self.ws_sz, eng.stream), "cublasLtMatmul(MXFP8)");
     }
 
-    pub fn linGemm(self: *BlackwellMxfp8Runner, eng: *const gpu.GpuEngine, opA_row: c_int, opB_row: c_int, m: u32, n: u32, k: u32, d_A: cu.CUdeviceptr, d_B: cu.CUdeviceptr, beta: f32, d_C: cu.CUdeviceptr) void {
+    pub fn linGemmDwPreA(self: *BlackwellMxfp8Runner, eng: *const gpu.GpuEngine, m: u32, n: u32, k: u32, d_B: cu.CUdeviceptr, d_C: cu.CUdeviceptr) void {
         const k_pad: u32 = (k + 31) & ~@as(u32, 31);
-        self.quantMat(eng, d_A, if (opA_row == cu.CUBLAS_OP_T) 1 else 0, self.d_buf_a, self.d_sf_a, m, k);
-        self.quantMat(eng, d_B, if (opB_row == cu.CUBLAS_OP_N) 1 else 0, self.d_buf_b, self.d_sf_b, n, k);
-        self.dispatchLt(eng, m, n, k_pad, self.d_buf_a, self.d_sf_a, self.d_buf_b, self.d_sf_b, beta, d_C);
+        self.quantMat(eng, d_B, 1, self.d_buf_b, self.d_sf_b, n, k);
+        self.dispatchLt(eng, m, n, k_pad, self.d_buf_a, self.d_sf_a, self.d_buf_b, self.d_sf_b, 1.0, d_C);
+    }
+
+    pub fn linGemmDxPreC(self: *BlackwellMxfp8Runner, eng: *const gpu.GpuEngine, m: u32, n: u32, k: u32, w: WSlot, d_C: cu.CUdeviceptr) void {
+        self.dispatchLt(eng, m, n, (k + 31) & ~@as(u32, 31), self.d_buf_c, self.d_sf_c, w.e4, w.sf, 0.0, d_C);
     }
 
     pub fn linGemmCachedB(self: *BlackwellMxfp8Runner, eng: *const gpu.GpuEngine, m: u32, n: u32, k: u32, d_A: cu.CUdeviceptr, w: WSlot, beta: f32, d_C: cu.CUdeviceptr) void {
@@ -442,8 +449,11 @@ const BlackwellMxfp8Runner = struct {
         const d_rtrl_tmp1 = wa.alloc(@max(t_u * d_u, @max(bh_u * 128 * d_u, b_u * 4 * mh_u * d_u)) * 2);
         var has_2d_rtrl = false;
 
-        self.linGemm(eng, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 256, D, T, d_dScores, d_Xn_L, 1.0, ptrOff(mod.d_grad_f32, lay.offE(), 4));
-        self.linGemmCachedB(eng, T, D, 256, d_dScores, self.w_e_t, 0.0, d_dXn);
+        const slot_c = WSlot{ .e4 = self.d_buf_c, .sf = self.d_sf_c };
+        const slot_a = WSlot{ .e4 = self.d_buf_a, .sf = self.d_sf_a };
+        self.quantDual(eng, d_dScores, slot_c, slot_a, T, 256);
+        self.linGemmDwPreA(eng, 256, D, T, d_Xn_L, ptrOff(mod.d_grad_f32, lay.offE(), 4));
+        self.linGemmDxPreC(eng, T, D, 256, self.w_e_t, d_dXn);
         cu.launch(eng.k.rms_norm_bwd_add_f32, .{ (T + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_dXn, d_X + l_u * td_f32, d_rstd + l_u * t_f32, d_dX, d_dX_bf16, T, D, @as(u32, 0), @as(u32, 1) }, "rms_top");
 
         var l_rev: usize = l_u;
@@ -451,8 +461,9 @@ const BlackwellMxfp8Runner = struct {
             l_rev -= 1;
             const d_Xn_l = d_Xn + l_rev * td_bf16;
             const d_Yb_l = d_Y_bf16 + l_rev * td_bf16;
-            self.linGemm(eng, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, D, D, T, d_dX_bf16, d_Yb_l, 1.0, ptrOff(mod.d_grad_f32, lay.offWOut(l_rev), 4));
-            self.linGemmCachedB(eng, T, D, D, d_dX_bf16, self.w_out_t[l_rev], 0.0, d_dY);
+            self.quantDual(eng, d_dX_bf16, slot_c, slot_a, T, D);
+            self.linGemmDwPreA(eng, D, D, T, d_Yb_l, ptrOff(mod.d_grad_f32, lay.offWOut(l_rev), 4));
+            self.linGemmDxPreC(eng, T, D, D, self.w_out_t[l_rev], d_dY);
 
             if (lay.is1d(l_rev)) {
                 const idx1 = lay.idx1d(l_rev);
@@ -468,14 +479,15 @@ const BlackwellMxfp8Runner = struct {
                 }
                 cu.launch(eng.k.quat_1d_bwd_emit, .{ q1d_blks, B, c1d_ntc }, 64, eng.stream, .{ d_UG_l, d_bg_l, d_H1_l, d_h1d_init + idx1 * bd_bytes, d_dY, d_cIn, d_dP_bf16, d_db_part_1d, d_dh0_l, C, D, c1d_ntc }, "q1d_bem");
                 cu.launch(eng.k.reduce_rows_add_f32, .{ (D + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_db_part_1d, ptrOff(mod.d_grad_f32, lay.offBG(l_rev), 4), B * c1d_ntc, D }, "q1d_rbg");
-                self.linGemm(eng, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 3 * D, D, T, d_dP_bf16, d_Xn_l, 1.0, ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4));
+                self.quantDual(eng, d_dP_bf16, slot_c, slot_a, T, 3 * D);
+                self.linGemmDwPreA(eng, 3 * D, D, T, d_Xn_l, ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4));
 
                 const n_bz: u32 = if (D <= 256) @min(B, 8) else if (D <= 512) @min(B, 4) else @max(@as(u32, 1), @min(B / 8, 4));
                 cu.checkCu(cu.cuEventRecord(eng.ev_rtrl_go, eng.stream), "ev_1d_go");
                 cu.checkCu(cu.cuStreamWaitEvent(eng.rtrl_stream, eng.ev_rtrl_go, 0), "wait_1d_go");
                 cu.launch(eng.k.rtrl_q1d_prep_tile, .{ (B * qd + 255) / 256, 1, 1 }, 256, eng.rtrl_stream, .{ d_UG_l, d_bg_l, d_rtrl_P, d_rtrl_tmp1, B, C, D }, "rtrl_1dp");
                 cu.launch(self.k_rtrl1d, .{ (D + 63) / 64, (D + 31) / 32, n_bz }, 128, eng.rtrl_stream, .{ d_dh0_l, d_rtrl_P, d_rtrl_tmp1, d_Xn_l, self.d_rtrl_z1d + idx1 * b_u * d_u * d_u, self.d_rtrl_z1d_sf + idx1 * b_u * d_u * (d_u >> 5), ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4), B, C, D }, "rtrl_1dmx");
-                self.linGemmCachedB(eng, T, D, 3 * D, d_dP_bf16, self.w_in_t[l_rev], 0.0, d_dXn);
+                self.linGemmDxPreC(eng, T, D, 3 * D, self.w_in_t[l_rev], d_dXn);
             } else {
                 const j2 = lay.idx2d(l_rev);
                 const d_A_init_l = d_A_init + j2 * tmh_f32;
@@ -514,7 +526,8 @@ const BlackwellMxfp8Runner = struct {
                 cu.launch(eng.k.q2d_chunk_prep_bwd, .{ (T_h + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_dA, d_dQ, d_dB, d_U + j2 * td_f32, d_AH0_sv + j2 * td_f32, d_AAW, d_A + j2 * tmh_f32, d_Q + j2 * tmh_f32, d_a_rs + j2 * th_f32, d_q_rs + j2 * th_f32, d_gw + j2 * th4_f32, d_dd_2d, d_dP_bf16, d_dgw, B, C, H, d_h, m_h, P }, "q2d_cpb");
                 const bg_cols_2d: u32 = 4 * H + H * m_h;
                 cu.launch(eng.k.reduce_rows_add_f32, .{ (bg_cols_2d + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_dgw, ptrOff(mod.d_grad_f32, lay.offBG(l_rev), 4), T, bg_cols_2d }, "q2d_rbg");
-                self.linGemm(eng, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, P, D, T, d_dP_bf16, d_Xn_l, 1.0, ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4));
+                self.quantDual(eng, d_dP_bf16, slot_c, slot_a, T, P);
+                self.linGemmDwPreA(eng, P, D, T, d_Xn_l, ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4));
 
                 const st_z2d: usize = 4 * mh_u * d_u;
                 const d_z2d_l = self.d_rtrl_z2d + j2 * bh_u * st_z2d;
@@ -530,7 +543,7 @@ const BlackwellMxfp8Runner = struct {
                     cu.launch(eng.k.rtrl_q2d_innov_tinv_bf16, .{ B_h, (D + 63) / 64, 1 }, 128, eng.rtrl_stream, .{ d_TiL_l + ch_i * 16384, d_rtrl_tmp1, d_Xn_l, d_gw + j2 * th4_f32, B, H, C, @as(u32, @intCast(ch_i)), D, n_ch }, "rtrl_2di");
                     cu.launch(self.k_rtrl2d_adv, .{ (4 * D) / 64, (m_h + 31) / 32, B_h }, 128, eng.rtrl_stream, .{ d_A_end_l + ch_i * st_32mh * 4, d_rtrl_tmp1, d_G_end_l, d_z2d_l, d_z2d_sf_l, n_ch, @as(u32, @intCast(ch_i)), m_h, D }, "rtrl_2da");
                 }
-                self.linGemmCachedB(eng, T, D, P, d_dP_bf16, self.w_in_t[l_rev], 0.0, d_dXn);
+                self.linGemmDxPreC(eng, T, D, P, self.w_in_t[l_rev], d_dXn);
             }
             cu.launch(eng.k.rms_norm_bwd_add_f32, .{ (T + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_dXn, d_X + l_rev * td_f32, d_rstd + l_rev * t_f32, d_dX, if (l_rev > 0) d_dX_bf16 else @as(cu.CUdeviceptr, 0), T, D, @as(u32, 1), @as(u32, if (l_rev > 0) 1 else 0) }, "rms_bwd");
         }
