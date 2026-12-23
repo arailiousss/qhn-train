@@ -3,19 +3,19 @@
 [![CI](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml/badge.svg)](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml)
 
 **Pure-Zig production continual pretraining & Blackwell `MXFP8` training harness for [`quaternion-householder-network`](https://github.com/arailiousss/quaternion-householder-network).**  
-Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core edits, enforced `zig fmt --check` (zero line-packing), and a hard **`<= 4,500` Zig LoC** complexity ceiling (currently **`4,381 / 4,500` LoC**).
+Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core edits, enforced `zig fmt --check` (zero line-packing), and a hard **`<= 4,500` Zig LoC** complexity ceiling (currently **`4,422 / 4,500` LoC**).
 
 ---
 
 ## Capabilities
 
 - **Blackwell Native `MXFP8` Training Backend (`--precision mxfp8`, `sm_120a` / `sm_100a`):**
-  - Combines `cuBLASLt` `VEC32_UE8M0` linear projections (`W_in`, `W_out`, `E`) with 64-bit/32-bit vectorized `quant_mxfp8_bf16` (`19` regs, `0` spills) + single-read dual-layout `quant_mxfp8_dual_bf16` (`26` regs, `0` spills), once-per-step cached `MXFP8` weights (`W_N` + `W_T`), `MXFP8` `Z_1D` RTRL (`rtrl_q1d_fused_update_mxfp8`, `135` regs, `0` spills), and `MXFP8` `Z_2D` RTRL (`rtrl_q2d_grad_mxfp8` + SRAM-resident chunk-fused `rtrl_q2d_chunk_fused_mxfp8`, `48`/`155` regs, `0` spills), while reusing `qhn`'s exact `1D` Cayley, `2D` Compact WY (`BF16`), and `Resolvent Muon` (`FP16` SYRK) unchanged.
+  - Combines `cuBLASLt` `VEC32_UE8M0` linear projections (`W_in`, `W_out`, `E`) with 64-bit/32-bit vectorized `quant_mxfp8_bf16` (`19` regs, `0` spills) + single-read dual-layout `quant_mxfp8_dual_bf16` (`26` regs, `0` spills), once-per-step cached `MXFP8` weights (`W_N` + `W_T`), `64x128`-tiled `MXFP8` `Z_1D` RTRL (`rtrl_q1d_fused_update_mxfp8`, `128` regs, `0` spills), and `MXFP8` `Z_2D` RTRL (`64x128` software-pipelined `rtrl_q2d_grad_mxfp8` + SRAM-resident full-`M_h<=64` chunk-fused `rtrl_q2d_chunk_fused_mxfp8`, `56`/`198` regs, `0` spills), while reusing `qhn`'s exact `1D` Cayley, `2D` Compact WY (`BF16`), and `Resolvent Muon` (`FP16` SYRK) unchanged.
   - **Measured RTX 5090 (`T4`, `2048xL32xM256`, `516.8M` params, `ReleaseFast`, live `nvidia-smi` power):**
     - Lossless `BF16` (`B=32 C=128 K=8`): `26.8 kB/s` (`~51.8 B/J`), `9.1 GiB` `.qstate`
-    - Blackwell `MXFP8` (`B=32 C=128 K=8`): **`44.3 kB/s` (`+65%`)**, **`84.3 B/J` (`+63%`)**, `5.7 GiB` `.qstate`
-    - Blackwell `MXFP8` (`B=48 C=128 K=8`): **`46.0 kB/s` (`+72%`)**, **`86.5 B/J` (`+67%`)**, `7.5 GiB` `.qstate`
-    - Blackwell `MXFP8` (`B=32 C=256 K=4`): **`46.8–46.9 kB/s` (`+75%`)**, **`91.4–92.0 B/J` (`+76–77%` vs `BF16`)**, `5.7 GiB` `.qstate`, `0.00e0` exact `.qstate` save/resume parity.
+    - Blackwell `MXFP8` (`B=32 C=128 K=8`): **`44.8 kB/s` (`+67%`)**, **`82.9 B/J` (`+60%`)**, `5.7 GiB` `.qstate`
+    - Blackwell `MXFP8` (`B=48 C=128 K=8`): **`46.8 kB/s` (`+75%`)**, **`85.6 B/J` (`+65%`)**, `7.5 GiB` `.qstate`
+    - Blackwell `MXFP8` (`B=32 C=256 K=4`): **`47.4–47.5 kB/s` (`+77%`)**, **`88.8–94.4 B/J` (`+71–82%` vs `BF16`)**, `5.7 GiB` `.qstate`, `0.00e0` exact `.qstate` save/resume parity (`512xL4xM256` `4step_update_cos = 0.95112`).
   - Auto-disables cleanly on pure CPU (`-Dcuda=false`) and Ampere (`-Dgpu-arch=sm_86`) builds with zero `cuBLASLt` dependency.
 - **Pure-Zig Streaming Corpus Packer (`qhn-train pack`):**
   - Natively reads **Apache Parquet** (`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`; `DATA_PAGE` v1/v2; `PLAIN`, `RLE_DICTIONARY`, `DELTA_LENGTH_BYTE_ARRAY`), **JSONL** (plain, `.gz`, `.zst`), and raw UTF-8 text — **zero Python, zero external libraries**.
@@ -54,7 +54,7 @@ zig build test
 
 ---
 
-## Architecture & LoC Budget (`4,381 / 4,500` `zig fmt` LoC)
+## Architecture & LoC Budget (`4,422 / 4,500` `zig fmt` LoC)
 
 | File | Responsibility |
 |---|---|
