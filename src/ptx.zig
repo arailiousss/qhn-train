@@ -364,6 +364,23 @@ pub inline fn tileMma32x64Bf16(delta: *[4][4]f32, smA: u32, smB: u32, wm: u32, w
         }
     }
 }
+pub inline fn tileMma64x128Bf16(delta: *[4][4]f32, smA: u32, smB: u32, wm: u32, wn: u32, lane: u32) void {
+    const a_k_l: u32 = ((lane >> 4) << 3) | (lane & 7);
+    const a_c_l: u32 = (lane >> 3) & 1;
+    const b_k_l: u32 = lane & 15;
+    const b_c_l: u32 = lane >> 4;
+    inline for (0..2) |ks| {
+        const k_off: u32 = @as(u32, @intCast(ks)) * 16;
+        const ak = k_off + a_k_l;
+        const af = ldMatrixX4Trans(smA + ak * 128 + (((wm >> 3) + a_c_l) ^ (ak & 7)) * 16);
+        const bk = k_off + b_k_l;
+        inline for (0..2) |np| {
+            const bf = ldMatrixX4Trans(smB + bk * 256 + (((wn >> 3) + @as(u32, @intCast(np)) * 2 + b_c_l) ^ (bk & 7)) * 16);
+            mmaM16N8K16Bf16(&delta[np * 2], af, bf[0], bf[1]);
+            mmaM16N8K16Bf16(&delta[np * 2 + 1], af, bf[2], bf[3]);
+        }
+    }
+}
 pub inline fn qMul(a: Quat, b: Quat) Quat {
     return .{
         .r = fmaF32(a.r, b.r, fmaF32(-a.x, b.x, fmaF32(-a.y, b.y, -(a.z * b.z)))),

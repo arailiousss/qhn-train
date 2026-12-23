@@ -567,7 +567,7 @@ const BlackwellMxfp8Runner = struct {
                 cu.checkCu(cu.cuEventRecord(eng.ev_rtrl_go, eng.stream), "ev_1d_go");
                 cu.checkCu(cu.cuStreamWaitEvent(eng.rtrl_stream, eng.ev_rtrl_go, 0), "wait_1d_go");
                 cu.launch(eng.k.rtrl_q1d_prep_tile, .{ (B * qd + 255) / 256, 1, 1 }, 256, eng.rtrl_stream, .{ d_UG_l, d_bg_l, d_rtrl_P, d_rtrl_tmp1, B, C, D }, "rtrl_1dp");
-                cu.launch(self.k_rtrl1d, .{ (D + 63) / 64, (D + 31) / 32, n_bz }, 128, eng.rtrl_stream, .{ d_dh0_l, d_rtrl_P, d_rtrl_tmp1, d_Xn_l, self.d_rtrl_z1d + idx1 * b_u * d_u * d_u, self.d_rtrl_z1d_sf + idx1 * b_u * d_u * (d_u >> 5), ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4), B, C, D }, "rtrl_1dmx");
+                cu.launch(self.k_rtrl1d, .{ (D + 127) / 128, (D + 63) / 64, n_bz }, 512, eng.rtrl_stream, .{ d_dh0_l, d_rtrl_P, d_rtrl_tmp1, d_Xn_l, self.d_rtrl_z1d + idx1 * b_u * d_u * d_u, self.d_rtrl_z1d_sf + idx1 * b_u * d_u * (d_u >> 5), ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4), B, C, D }, "rtrl_1dmx");
                 self.linGemmDxPreC(eng, T, D, 3 * D, self.w_in_t[l_rev], d_dXn);
             } else {
                 const j2 = lay.idx2d(l_rev);
@@ -618,7 +618,7 @@ const BlackwellMxfp8Runner = struct {
                 cu.launch(eng.k.rtrl_q2d_pack_dH0, .{ (B_h * m_h * qd_h + 255) / 256, 1, 1 }, 256, eng.rtrl_stream, .{ d_dH0_2d, d_rtrl_tmp1, B_h, @as(u32, 1), m_h, d_h }, "rtrl_2dp");
                 cu.checkCu(cu.cuEventRecord(eng.ev_rtrl_2d_done, eng.rtrl_stream), "ev_2d_q");
                 has_2d_rtrl = true;
-                cu.launch(self.k_rtrl2d_grad, .{ (D + 63) / 64, (d_h + 31) / 32, H }, 128, eng.rtrl_stream, .{ d_rtrl_tmp1, d_z2d_l, d_z2d_sf_l, ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4), 4 * B * m_h, d_h, D }, "rtrl_2dg");
+                cu.launch(self.k_rtrl2d_grad, .{ (D + 127) / 128, (d_h + 63) / 64, H }, 512, eng.rtrl_stream, .{ d_rtrl_tmp1, d_z2d_l, d_z2d_sf_l, ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4), 4 * B * m_h, d_h, D }, "rtrl_2dg");
                 cu.launch(self.k_rtrl2d_fused, .{ D / 32, B_h, 1 }, 128, eng.rtrl_stream, .{ d_A_init_l, d_A_end_l, d_TiL_l, d_G_end_l, d_Xn_l, d_gw + j2 * th4_f32, d_z2d_l, d_z2d_sf_l, B, C, n_ch, m_h, D }, "rtrl_2df");
                 self.linGemmDxPreC(eng, T, D, P, self.w_in_t[l_rev], d_dXn);
             }

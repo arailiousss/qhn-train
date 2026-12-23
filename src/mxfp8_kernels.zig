@@ -9,7 +9,8 @@ const ptx = @import("ptx.zig");
 const Quat = ptx.Quat;
 
 var sm_tr_buf: [32 * 33]u16 align(128) addrspace(.shared) = undefined;
-var sm_rtrl1d_buf: [7296]u16 align(128) addrspace(.shared) = undefined;
+var sm_rtrl1d_buf: [16512]u16 align(128) addrspace(.shared) = undefined;
+var sm_rtrl2d_grad_buf: [12288]u16 align(128) addrspace(.shared) = undefined;
 var sm_rtrl2d_fused: [12032]u32 align(128) addrspace(.shared) = undefined;
 
 inline fn emitMxfp8Quad(
@@ -157,43 +158,47 @@ export fn quant_mxfp8_dual_bf16(
 }
 
 inline fn smZ1dMxfp8Addr(sm_z: u32, r_loc: u32, c_u16: u32) u32 {
-    return sm_z + r_loc * 64 + ((c_u16 >> 3) ^ ((r_loc >> 1) & 3)) * 16 + (c_u16 & 7) * 2;
+    return sm_z + r_loc * 128 + ((c_u16 >> 3) ^ (r_loc & 7)) * 16 + (c_u16 & 7) * 2;
+}
+
+inline fn smZ2dOutAddr(sm_w: u32, r_loc: u32, c_u16: u32) u32 {
+    return sm_w + r_loc * 64 + ((c_u16 >> 3) ^ ((r_loc >> 1) & 3)) * 16 + (c_u16 & 7) * 2;
 }
 
 inline fn loadRtrl1dStage(
     sm_stage: u32,
-    K_ptr: u64,
-    X_ptr: u64,
-    b_u: u64,
-    c_u: u64,
-    d_u: u64,
+    K_bf16: [*]addrspace(.global) const u16,
+    Xn_bf16: [*]addrspace(.global) const u16,
+    b: u32,
+    C: u32,
+    D: u32,
     kt: u32,
     row_blk: u32,
     col_blk: u32,
-    D: u32,
     tid: u32,
 ) void {
-    const kr: u32 = tid >> 2;
-    const kc: u32 = tid & 3;
-    const gk_m: u32 = row_blk + kc * 8;
-    const vk = gk_m < D;
-    ptx.cpAsync16(
-        sm_stage + kr * 64 + (kc ^ ((kr >> 1) & 3)) * 16,
-        K_ptr + ((b_u * c_u + @as(u64, kt + kr)) * d_u + @as(u64, if (vk) gk_m else 0)) * 2,
-        if (vk) 16 else 0,
-    );
-    inline for (0..2) |it| {
-        const idx: u32 = tid + @as(u32, @intCast(it)) * 128;
-        const xr: u32 = idx >> 3;
-        const xc: u32 = idx & 7;
-        const gx: u32 = col_blk + xc * 8;
-        const vx = gx < D;
+    const bc: u64 = @as(u64, b) * @as(u64, C);
+    const d_u: u64 = D;
+    if (tid < 256) {
+        const kr: u32 = tid >> 3;
+        const kc: u32 = tid & 7;
+        const gk_m: u32 = row_blk + kc * 8;
+        const vk = gk_m < D;
         ptx.cpAsync16(
-            sm_stage + 2048 + xr * 128 + (xc ^ (xr & 7)) * 16,
-            X_ptr + ((b_u * c_u + @as(u64, kt + xr)) * d_u + @as(u64, if (vx) gx else 0)) * 2,
-            if (vx) 16 else 0,
+            sm_stage + kr * 128 + (kc ^ (kr & 7)) * 16,
+            @intFromPtr(K_bf16) + ((bc + @as(u64, kt + kr)) * d_u + @as(u64, if (vk) gk_m else 0)) * 2,
+            if (vk) 16 else 0,
         );
     }
+    const xr: u32 = tid >> 4;
+    const xc: u32 = tid & 15;
+    const gx: u32 = col_blk + xc * 8;
+    const vx = gx < D;
+    ptx.cpAsync16(
+        sm_stage + 4096 + xr * 256 + (xc ^ (xr & 7)) * 16,
+        @intFromPtr(Xn_bf16) + ((bc + @as(u64, kt + xr)) * d_u + @as(u64, if (vx) gx else 0)) * 2,
+        if (vx) 16 else 0,
+    );
     ptx.cpAsyncCommit();
 }
 
@@ -228,7 +233,7 @@ inline fn rtrl1dAccumRowMxfp8(
         2 => .{ p0.y, p0.z, p0.r, -p0.x },
         else => .{ p0.z, -p0.y, p0.x, p0.r },
     };
-    const sf_addr = sm_sf + r_loc * 2 + (wn >> 5);
+    const sf_addr = sm_sf + r_loc * 4 + (wn >> 5);
     const s_old = ptx.ue8m0ToF32(ptx.ldSharedU8(sf_addr));
     var zn: [4][2]f32 = undefined;
     var mx: f32 = 0.0;
@@ -270,78 +275,66 @@ export fn rtrl_q1d_fused_update_mxfp8(
     C: u32,
     D: u32,
 ) callconv(.nvptx_kernel) void {
-    const col_blk = ptx.ctaidX() * 64;
-    const row_blk = ptx.ctaidY() * 32;
+    const col_blk = ptx.ctaidX() * 128;
+    const row_blk = ptx.ctaidY() * 64;
     const bz = ptx.ctaidZ();
     if (bz >= B) return;
     const n_bz = ptx.gridDimZ();
     const tid = ptx.tidX();
     const warp = tid >> 5;
     const lane = tid & 31;
-    const wm = (warp >> 1) * 16;
-    const wn = (warp & 1) * 32;
+    const wm = (warp >> 2) * 16;
+    const wn = (warp & 3) * 32;
     const grp = lane >> 2;
     const tid_g = lane & 3;
     const lb = lane & ~@as(u32, 12);
     const comp = grp & 3;
     const r0_g = row_blk + wm + grp;
     const r1_g = r0_g + 8;
-    const d_u: u64 = D;
-    const d_sf: u64 = D >> 5;
-    const c_u: u64 = C;
-    const dd: u64 = d_u * d_u;
-    const d_dsf: u64 = d_u * d_sf;
-    const K_ptr: u64 = @intFromPtr(K_bf16);
-    const X_ptr: u64 = @intFromPtr(Xn_bf16);
-    const Z_ptr: u64 = @intFromPtr(z1d_e4m3);
     const sm_root = ptx.smemPtrU32(&sm_rtrl1d_buf);
-    const sm_z = sm_root + 12288;
-    const sm_sf = sm_z + 2048;
-    const zr = tid >> 2;
-    const zc = tid & 3;
+    const sm_z = sm_root + 24576;
+    const sm_sf = sm_z + 8192;
+    const zr = tid >> 3;
+    const zc = tid & 7;
     const z_rg = row_blk + zr;
     const z_cg = col_blk + zc * 16;
     const z_valid = z_rg < D and z_cg < D;
-    const z_sm_off = sm_z + zr * 64 + (zc ^ ((zr >> 1) & 3)) * 16;
-    const sf_rg = row_blk + (tid >> 1);
-    const sf_kb = (col_blk >> 5) + (tid & 1);
-    const sf_valid = tid < 64 and sf_rg < D and sf_kb < (D >> 5);
+    const z_sm_off = sm_z + zr * 128 + (zc ^ (zr & 7)) * 16;
+    const sf_rg = row_blk + (tid >> 2);
+    const sf_kb = (col_blk >> 5) + (tid & 3);
+    const sf_valid = tid < 256 and sf_rg < D and sf_kb < (D >> 5);
 
     var g_acc: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
     var stage: u32 = 0;
-    loadRtrl1dStage(sm_root, K_ptr, X_ptr, bz, c_u, d_u, 0, row_blk, col_blk, D, tid);
+    loadRtrl1dStage(sm_root, K_bf16, Xn_bf16, bz, C, D, 0, row_blk, col_blk, tid);
     var b: u32 = bz;
     while (b < B) : (b += n_bz) {
-        const b_u: u64 = b;
-        const z_base: u64 = Z_ptr + b_u * dd;
+        const d_u: u64 = D;
+        const d_sf: u64 = D >> 5;
+        const z_base: u64 = @intFromPtr(z1d_e4m3) + @as(u64, b) * d_u * d_u;
+        const sf_off: usize = @intCast((@as(u64, b) * d_u + @as(u64, sf_rg)) * d_sf + @as(u64, sf_kb));
         ptx.cpAsync16(
             z_sm_off,
             z_base + (@as(u64, if (z_valid) z_rg else 0) * d_u + @as(u64, if (z_valid) z_cg else 0)),
             if (z_valid) 16 else 0,
         );
         ptx.cpAsyncCommit();
-        if (tid < 64) {
-            ptx.stSharedU8(
-                sm_sf + tid,
-                if (sf_valid) z1d_sf[@intCast(b_u * d_dsf + @as(u64, sf_rg) * d_sf + @as(u64, sf_kb))] else 0,
-            );
-        }
+        if (tid < 256) ptx.stSharedU8(sm_sf + tid, if (sf_valid) z1d_sf[sf_off] else 0);
         var delta: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
         var kt: u32 = 0;
         while (kt < C) : (kt += 32) {
             const has_next_kt = (kt + 32 < C);
             if (has_next_kt or (b + n_bz < B)) {
                 loadRtrl1dStage(
-                    sm_root + (stage ^ 1) * 6144,
-                    K_ptr,
-                    X_ptr,
-                    if (has_next_kt) b_u else @as(u64, b + n_bz),
-                    c_u,
-                    d_u,
+                    sm_root + (stage ^ 1) * 12288,
+                    K_bf16,
+                    Xn_bf16,
+                    if (has_next_kt) b else (b + n_bz),
+                    C,
+                    D,
                     if (has_next_kt) (kt + 32) else 0,
                     row_blk,
                     col_blk,
-                    D,
                     tid,
                 );
                 if (kt == 0) ptx.cpAsyncWait(2) else ptx.cpAsyncWait(1);
@@ -351,8 +344,8 @@ export fn rtrl_q1d_fused_update_mxfp8(
                 ptx.cpAsyncWait(0);
             }
             ptx.barSync();
-            const sm_cur = sm_root + stage * 6144;
-            ptx.tileMma32x64Bf16(&delta, sm_cur, sm_cur + 2048, wm, wn, lane);
+            const sm_cur = sm_root + stage * 12288;
+            ptx.tileMma64x128Bf16(&delta, sm_cur, sm_cur + 4096, wm, wn, lane);
             ptx.barSync();
             stage ^= 1;
         }
@@ -363,9 +356,10 @@ export fn rtrl_q1d_fused_update_mxfp8(
         rtrl1dAccumRowMxfp8(1, dh0_f32, P_f32, b_d, r1_g & ~@as(u32, 3), D, comp, sm_z, sm_sf, wm + grp + 8, wn, tid_g, lb, delta, &g_acc);
         ptx.barSync();
         if (z_valid) ptx.stGlobalV4U32(z_base + (@as(u64, z_rg) * d_u + @as(u64, z_cg)), ptx.ldSharedV4U32(z_sm_off));
-        if (sf_valid) z1d_sf[@intCast(b_u * d_dsf + @as(u64, sf_rg) * d_sf + @as(u64, sf_kb))] = ptx.ldSharedU8(sm_sf + tid);
+        if (sf_valid) z1d_sf[sf_off] = ptx.ldSharedU8(sm_sf + tid);
         if (b + n_bz < B) ptx.barSync();
     }
+    const d_u: u64 = D;
     const gw_ptr: u64 = @intFromPtr(grad_wu_f32);
     const gw0: u64 = @as(u64, r0_g) * d_u;
     const gw1: u64 = @as(u64, r1_g) * d_u;
@@ -395,48 +389,43 @@ export fn rtrl_q1d_fused_update_mxfp8(
     }
 }
 
-/// Unpacks `[32, 64]` MXFP8 (`E4M3` + `UE8M0`/32) slab of `Z_2D` into swizzled `BF16` shared tile `smB`.
-inline fn loadZ2dTileToSmemBf16(
-    smB: u32,
+const Z2dFetch = struct { raw: [2]u32, s: f32 };
+
+inline fn prefetchZ2d64x128(
     z_ptr: u64,
     z_sf: [*]addrspace(.global) const u8,
-    row_base: u32,
+    kt: u32,
     K_rows: u32,
     col_blk: u32,
     N_cols: u32,
-    tid: u32,
-) void {
-    const zr: u32 = tid >> 2;
-    const zc: u32 = tid & 3;
-    const rg: u32 = row_base + zr;
-    const cg: u32 = col_blk + zc * 16;
+    zr: u32,
+    zc: u32,
+) Z2dFetch {
+    const rg: u32 = kt + zr;
+    const cg: u32 = col_blk + zc * 8;
     if (rg < K_rows and cg < N_cols) {
-        const raw = ptx.ldGlobalV4U32(z_ptr + @as(u64, rg) * @as(u64, N_cols) + @as(u64, cg));
-        const s = ptx.ue8m0ToF32(z_sf[@as(usize, rg) * @as(usize, N_cols >> 5) + @as(usize, cg >> 5)]);
-        inline for (0..2) |half| {
-            const w0 = raw[half * 2];
-            const w1 = raw[half * 2 + 1];
-            const p0 = ptx.unpackE4m3x2(@truncate(w0));
-            const p1 = ptx.unpackE4m3x2(@truncate(w0 >> 16));
-            const p2 = ptx.unpackE4m3x2(@truncate(w1));
-            const p3 = ptx.unpackE4m3x2(@truncate(w1 >> 16));
-            const xc: u32 = zc * 2 + @as(u32, @intCast(half));
-            ptx.stSharedV4U32(smB + zr * 128 + (xc ^ (zr & 7)) * 16, .{
-                ptx.packBf16x2(p0[0] * s, p0[1] * s),
-                ptx.packBf16x2(p1[0] * s, p1[1] * s),
-                ptx.packBf16x2(p2[0] * s, p2[1] * s),
-                ptx.packBf16x2(p3[0] * s, p3[1] * s),
-            });
-        }
-    } else {
-        inline for (0..2) |half| {
-            const xc: u32 = zc * 2 + @as(u32, @intCast(half));
-            ptx.stSharedV4U32(smB + zr * 128 + (xc ^ (zr & 7)) * 16, .{ 0, 0, 0, 0 });
-        }
+        return .{
+            .raw = ptx.ldGlobalV2U32(z_ptr + @as(u64, rg) * @as(u64, N_cols) + @as(u64, cg)),
+            .s = ptx.ue8m0ToF32(z_sf[@as(usize, rg) * @as(usize, N_cols >> 5) + @as(usize, cg >> 5)]),
+        };
     }
+    return .{ .raw = .{ 0, 0 }, .s = 0.0 };
 }
 
-/// 2D RTRL gradient accumulation from MXFP8 `Z_2D`: `grad_win[h] += Dpack[h]^T @ Z2d[h]` (`[d_h, K] @ [K, D]`).
+inline fn storeZ2d64x128(smB: u32, f: Z2dFetch, zr: u32, zc: u32) void {
+    const p0 = ptx.unpackE4m3x2(@truncate(f.raw[0]));
+    const p1 = ptx.unpackE4m3x2(@truncate(f.raw[0] >> 16));
+    const p2 = ptx.unpackE4m3x2(@truncate(f.raw[1]));
+    const p3 = ptx.unpackE4m3x2(@truncate(f.raw[1] >> 16));
+    ptx.stSharedV4U32(smB + zr * 256 + (zc ^ (zr & 7)) * 16, .{
+        ptx.packBf16x2(p0[0] * f.s, p0[1] * f.s),
+        ptx.packBf16x2(p1[0] * f.s, p1[1] * f.s),
+        ptx.packBf16x2(p2[0] * f.s, p2[1] * f.s),
+        ptx.packBf16x2(p3[0] * f.s, p3[1] * f.s),
+    });
+}
+
+/// Software-pipelined double-buffered `64x128` 2D RTRL gradient accumulation over MXFP8 `Z_2D`.
 export fn rtrl_q2d_grad_mxfp8(
     noalias Dpack_bf16: [*]addrspace(.global) const u16,
     noalias z2d_e4m3: [*]addrspace(.global) const u8,
@@ -446,42 +435,69 @@ export fn rtrl_q2d_grad_mxfp8(
     d_h: u32,
     D: u32,
 ) callconv(.nvptx_kernel) void {
-    const col_blk = ptx.ctaidX() * 64;
-    const row_blk = ptx.ctaidY() * 32;
+    const col_blk = ptx.ctaidX() * 128;
+    const row_blk = ptx.ctaidY() * 64;
     const h = ptx.ctaidZ();
     const tid = ptx.tidX();
     const warp = tid >> 5;
     const lane = tid & 31;
-    const wm = (warp >> 1) * 16;
-    const wn = (warp & 1) * 32;
+    const wm = (warp >> 2) * 16;
+    const wn = (warp & 3) * 32;
     const grp = lane >> 2;
     const tid_g = lane & 3;
-    const smA = ptx.smemPtrU32(&sm_rtrl1d_buf);
-    const smB = smA + 2048;
+    const sm_root = ptx.smemPtrU32(&sm_rtrl2d_grad_buf);
     const dp_ptr: u64 = @intFromPtr(Dpack_bf16) + @as(u64, h) * @as(u64, K) * @as(u64, d_h) * 2;
     const z_ptr: u64 = @intFromPtr(z2d_e4m3) + @as(u64, h) * @as(u64, K) * @as(u64, D);
     const z_sf_h = z2d_sf + @as(usize, h) * @as(usize, K) * @as(usize, D >> 5);
-    const kr: u32 = tid >> 2;
-    const kc: u32 = tid & 3;
+    const kr: u32 = tid >> 3;
+    const kc: u32 = tid & 7;
     const gc: u32 = row_blk + kc * 8;
-    const a_sm_off: u32 = smA + kr * 64 + (kc ^ ((kr >> 1) & 3)) * 16;
+    const a_sm_rel: u32 = kr * 128 + (kc ^ (kr & 7)) * 16;
+    const zr: u32 = tid >> 4;
+    const zc: u32 = tid & 15;
 
     var acc: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
-    var kt: u32 = 0;
-    while (kt < K) : (kt += 32) {
-        const gk = kt + kr;
-        const ok = gk < K and gc < d_h;
-        ptx.cpAsync16(
-            a_sm_off,
-            dp_ptr + (@as(u64, if (ok) gk else 0) * @as(u64, d_h) + @as(u64, if (ok) gc else 0)) * 2,
-            if (ok) 16 else 0,
-        );
+    var stage: u32 = 0;
+    if (K > 0) {
+        if (tid < 256) {
+            const ok = kr < K and gc < d_h;
+            ptx.cpAsync16(
+                sm_root + a_sm_rel,
+                dp_ptr + (@as(u64, if (ok) kr else 0) * @as(u64, d_h) + @as(u64, if (ok) gc else 0)) * 2,
+                if (ok) 16 else 0,
+            );
+        }
         ptx.cpAsyncCommit();
-        loadZ2dTileToSmemBf16(smB, z_ptr, z_sf_h, kt, K, col_blk, D, tid);
+        storeZ2d64x128(sm_root + 4096, prefetchZ2d64x128(z_ptr, z_sf_h, 0, K, col_blk, D, zr, zc), zr, zc);
         ptx.cpAsyncWait(0);
         ptx.barSync();
-        ptx.tileMma32x64Bf16(&acc, smA, smB, wm, wn, lane);
-        ptx.barSync();
+    }
+    var kt: u32 = 0;
+    while (kt < K) : (kt += 32) {
+        const has_next = (kt + 32 < K);
+        const sm_next = sm_root + (stage ^ 1) * 12288;
+        var next_z: Z2dFetch = undefined;
+        if (has_next) {
+            if (tid < 256) {
+                const gk = kt + 32 + kr;
+                const ok = gk < K and gc < d_h;
+                ptx.cpAsync16(
+                    sm_next + a_sm_rel,
+                    dp_ptr + (@as(u64, if (ok) gk else 0) * @as(u64, d_h) + @as(u64, if (ok) gc else 0)) * 2,
+                    if (ok) 16 else 0,
+                );
+            }
+            ptx.cpAsyncCommit();
+            next_z = prefetchZ2d64x128(z_ptr, z_sf_h, kt + 32, K, col_blk, D, zr, zc);
+        }
+        const sm_cur = sm_root + stage * 12288;
+        ptx.tileMma64x128Bf16(&acc, sm_cur, sm_cur + 4096, wm, wn, lane);
+        if (has_next) {
+            storeZ2d64x128(sm_next + 4096, next_z, zr, zc);
+            ptx.cpAsyncWait(0);
+            ptx.barSync();
+            stage ^= 1;
+        }
     }
     const r0_g = row_blk + wm + grp;
     const r1_g = r0_g + 8;
@@ -843,7 +859,7 @@ export fn rtrl_q2d_chunk_fused_mxfp8(
             const inv_new = ptx.ue8m0ToInvF32(sf_new);
             inline for (0..4) |ns| {
                 ptx.stSharedU16(
-                    smZ1dMxfp8Addr(sm_w, r_loc, (wn >> 1) + @as(u32, @intCast(ns)) * 4 + tid_g),
+                    smZ2dOutAddr(sm_w, r_loc, (wn >> 1) + @as(u32, @intCast(ns)) * 4 + tid_g),
                     ptx.packE4m3x2(zn[ns][0] * inv_new, zn[ns][1] * inv_new),
                 );
             }
