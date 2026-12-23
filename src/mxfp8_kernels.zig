@@ -30,6 +30,13 @@ inline fn ldGlobalV2U32(a: u64) [2]u32 {
     asm volatile ("ld.global.v2.u32 {%[r0], %[r1]}, [%[a]];" : [r0] "=r" (r0), [r1] "=r" (r1) : [a] "l" (a));
     return .{ r0, r1 };
 }
+inline fn ldGlobalV4U32(a: u64) [4]u32 {
+    var r0: u32 = undefined; var r1: u32 = undefined; var r2: u32 = undefined; var r3: u32 = undefined;
+    asm volatile ("ld.global.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[a]];" : [r0] "=r" (r0), [r1] "=r" (r1), [r2] "=r" (r2), [r3] "=r" (r3) : [a] "l" (a));
+    return .{ r0, r1, r2, r3 };
+}
+inline fn stSharedV4U32(a: u32, v: [4]u32) void { asm volatile ("st.shared.v4.u32 [%[a]], {%[v0], %[v1], %[v2], %[v3]};" :: [a] "r" (a), [v0] "r" (v[0]), [v1] "r" (v[1]), [v2] "r" (v[2]), [v3] "r" (v[3])); }
+inline fn packBf16x2(lo: f32, hi: f32) u32 { return asm ("cvt.rn.bf16x2.f32 %[r], %[hi], %[lo];" : [r] "=r" (-> u32) : [hi] "f" (hi), [lo] "f" (lo)); }
 inline fn stGlobalV4U32(a: u64, v: [4]u32) void { asm volatile ("st.global.v4.u32 [%[a]], {%[v0], %[v1], %[v2], %[v3]};" :: [a] "l" (a), [v0] "r" (v[0]), [v1] "r" (v[1]), [v2] "r" (v[2]), [v3] "r" (v[3])); }
 inline fn cpAsync16(d: u32, s: u64, sz: u32) void { asm volatile ("cp.async.cg.shared.global [%[d]], [%[s]], 16, %[sz];" :: [d] "r" (d), [s] "l" (s), [sz] "r" (sz)); }
 inline fn cpAsyncCommit() void { asm volatile ("cp.async.commit_group;"); }
@@ -313,4 +320,199 @@ export fn rtrl_q1d_fused_update_mxfp8(
             }
         }
     }
+}
+
+/// Unpacks `[32, 64]` MXFP8 (`E4M3` + `UE8M0`/32) slab of `Z_2D` into swizzled `BF16` shared tile `smB`.
+inline fn loadZ2dTileToSmemBf16(smB: u32, z_ptr: u64, z_sf: [*]addrspace(.global) const u8, row_base: u32, K_rows: u32, col_blk: u32, N_cols: u32, tid: u32) void {
+    const zr: u32 = tid >> 2;
+    const zc: u32 = tid & 3;
+    const rg: u32 = row_base + zr;
+    const cg: u32 = col_blk + zc * 16;
+    if (rg < K_rows and cg < N_cols) {
+        const raw = ldGlobalV4U32(z_ptr + @as(u64, rg) * @as(u64, N_cols) + @as(u64, cg));
+        const s = ue8m0ToF32(z_sf[@as(usize, rg) * @as(usize, N_cols >> 5) + @as(usize, cg >> 5)]);
+        inline for (0..2) |half| {
+            const w0 = raw[half * 2]; const w1 = raw[half * 2 + 1];
+            const p0 = unpackE4m3x2(@truncate(w0)); const p1 = unpackE4m3x2(@truncate(w0 >> 16));
+            const p2 = unpackE4m3x2(@truncate(w1)); const p3 = unpackE4m3x2(@truncate(w1 >> 16));
+            const xc: u32 = zc * 2 + @as(u32, @intCast(half));
+            stSharedV4U32(smB + zr * 128 + (xc ^ (zr & 7)) * 16, .{ packBf16x2(p0[0] * s, p0[1] * s), packBf16x2(p1[0] * s, p1[1] * s), packBf16x2(p2[0] * s, p2[1] * s), packBf16x2(p3[0] * s, p3[1] * s) });
+        }
+    } else {
+        inline for (0..2) |half| stSharedV4U32(smB + zr * 128 + ((zc * 2 + @as(u32, @intCast(half))) ^ (zr & 7)) * 16, .{ 0, 0, 0, 0 });
+    }
+}
+
+/// 2D RTRL gradient accumulation from MXFP8 `Z_2D`: `grad_win[h] += Dpack[h]^T @ Z2d[h]` (`[d_h, K] @ [K, D]`).
+export fn rtrl_q2d_grad_mxfp8(
+    noalias Dpack_bf16: [*]addrspace(.global) const u16,
+    noalias z2d_e4m3: [*]addrspace(.global) const u8,
+    noalias z2d_sf: [*]addrspace(.global) const u8,
+    noalias grad_win_f32: [*]addrspace(.global) f32,
+    K: u32,
+    d_h: u32,
+    D: u32,
+) callconv(.nvptx_kernel) void {
+    const col_blk = ctaidX() * 64; const row_blk = ctaidY() * 32; const h = ctaidZ();
+    const tid = tidX(); const warp = tid >> 5; const lane = tid & 31;
+    const wm = (warp >> 1) * 16; const wn = (warp & 1) * 32;
+    const grp = lane >> 2; const tid_g = lane & 3;
+    const smA = smemPtrU32(&sm_rtrl1d_buf); const smB = smA + 2048;
+    const dp_ptr: u64 = @intFromPtr(Dpack_bf16) + @as(u64, h) * @as(u64, K) * @as(u64, d_h) * 2;
+    const z_ptr: u64 = @intFromPtr(z2d_e4m3) + @as(u64, h) * @as(u64, K) * @as(u64, D);
+    const z_sf_h = z2d_sf + @as(usize, h) * @as(usize, K) * @as(usize, D >> 5);
+    const kr: u32 = tid >> 2; const kc: u32 = tid & 3; const gc: u32 = row_blk + kc * 8;
+    const a_sm_off: u32 = smA + kr * 64 + (kc ^ ((kr >> 1) & 3)) * 16;
+
+    var acc: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
+    var kt: u32 = 0;
+    while (kt < K) : (kt += 32) {
+        const gk = kt + kr;
+        const ok = gk < K and gc < d_h;
+        cpAsync16(a_sm_off, dp_ptr + (@as(u64, if (ok) gk else 0) * @as(u64, d_h) + @as(u64, if (ok) gc else 0)) * 2, if (ok) 16 else 0);
+        cpAsyncCommit();
+        loadZ2dTileToSmemBf16(smB, z_ptr, z_sf_h, kt, K, col_blk, D, tid);
+        cpAsyncWait(0);
+        barSync();
+        tileMma32x64Bf16(&acc, smA, smB, wm, wn, lane);
+        barSync();
+    }
+    const r0_g = row_blk + wm + grp; const r1_g = r0_g + 8;
+    const gw_base: usize = @as(usize, h) * @as(usize, d_h) * @as(usize, D);
+    inline for (0..4) |ns| {
+        const c0 = col_blk + wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
+        if (c0 < D) {
+            if (r0_g < d_h) { grad_win_f32[gw_base + @as(usize, r0_g) * @as(usize, D) + c0] += acc[ns][0]; grad_win_f32[gw_base + @as(usize, r0_g) * @as(usize, D) + c0 + 1] += acc[ns][1]; }
+            if (r1_g < d_h) { grad_win_f32[gw_base + @as(usize, r1_g) * @as(usize, D) + c0] += acc[ns][2]; grad_win_f32[gw_base + @as(usize, r1_g) * @as(usize, D) + c0 + 1] += acc[ns][3]; }
+        }
+    }
+}
+
+/// 2D RTRL chunk query from MXFP8 `Z_2D`: `AZ[bh] = bf16(A_init[bh, ch_i] @ Z2d[bh])` (`[32, M_h] @ [M_h, 4*D]`).
+export fn rtrl_q2d_az_mxfp8(
+    noalias A_init_f32: [*]addrspace(.global) const f32,
+    noalias z2d_e4m3: [*]addrspace(.global) const u8,
+    noalias z2d_sf: [*]addrspace(.global) const u8,
+    noalias out_az_bf16: [*]addrspace(.global) u16,
+    n_ch: u32,
+    M_h: u32,
+    D: u32,
+) callconv(.nvptx_kernel) void {
+    const col_blk = ctaidX() * 64; const bh = ctaidY();
+    const tid = tidX(); const warp = tid >> 5; const lane = tid & 31;
+    const wm = (warp >> 1) * 16; const wn = (warp & 1) * 32;
+    const grp = lane >> 2; const tid_g = lane & 3;
+    const d4: u32 = 4 * D;
+    const smA = smemPtrU32(&sm_rtrl1d_buf); const smB = smA + 2048;
+    const ai_base: usize = @as(usize, bh) * @as(usize, n_ch) * 32 * @as(usize, M_h);
+    const z_ptr: u64 = @intFromPtr(z2d_e4m3) + @as(u64, bh) * @as(u64, M_h) * @as(u64, d4);
+    const z_sf_bh = z2d_sf + @as(usize, bh) * @as(usize, M_h) * @as(usize, d4 >> 5);
+    const k_loc: u32 = tid >> 2; const t_grp: u32 = tid & 3;
+    const a_sm_off: u32 = smA + k_loc * 64 + (t_grp ^ ((k_loc >> 1) & 3)) * 16;
+
+    var acc: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
+    var mk: u32 = 0;
+    while (mk < M_h) : (mk += 32) {
+        const mg = mk + k_loc;
+        var av: [4]u32 = .{ 0, 0, 0, 0 };
+        if (mg < M_h) {
+            inline for (0..4) |p| {
+                const t0 = t_grp * 8 + @as(u32, @intCast(p)) * 2;
+                av[p] = packBf16x2(A_init_f32[ai_base + @as(usize, t0) * @as(usize, M_h) + mg], A_init_f32[ai_base + @as(usize, t0 + 1) * @as(usize, M_h) + mg]);
+            }
+        }
+        stSharedV4U32(a_sm_off, av);
+        loadZ2dTileToSmemBf16(smB, z_ptr, z_sf_bh, mk, M_h, col_blk, d4, tid);
+        barSync();
+        tileMma32x64Bf16(&acc, smA, smB, wm, wn, lane);
+        if (mk + 32 < M_h) barSync();
+    }
+    const az_ptr: u64 = @intFromPtr(out_az_bf16) + @as(u64, bh) * 32 * @as(u64, d4) * 2;
+    const r0 = wm + grp; const r1 = r0 + 8;
+    inline for (0..4) |ns| {
+        const c0 = col_blk + wn + @as(u32, @intCast(ns)) * 8 + tid_g * 2;
+        if (c0 < d4) {
+            stGlobalU32(az_ptr + (@as(u64, r0) * @as(u64, d4) + @as(u64, c0)) * 2, packBf16x2(acc[ns][0], acc[ns][1]));
+            stGlobalU32(az_ptr + (@as(u64, r1) * @as(u64, d4) + @as(u64, c0)) * 2, packBf16x2(acc[ns][2], acc[ns][3]));
+        }
+    }
+}
+
+inline fn rtrl2dUpdateRowMxfp8(comptime half: usize, g_end: f32, sm_z: u32, sm_sf: u32, r_loc: u32, wn: u32, tid_g: u32, delta: [4][4]f32) void {
+    const sf_addr = sm_sf + r_loc * 2 + (wn >> 5);
+    const s_old = ue8m0ToF32(ldSharedU8(sf_addr));
+    var zn: [4][2]f32 = undefined;
+    var mx: f32 = 0.0;
+    inline for (0..4) |ns| {
+        const sz_a = smZ1dMxfp8Addr(sm_z, r_loc, (wn >> 1) + @as(u32, @intCast(ns)) * 4 + tid_g);
+        const z = unpackE4m3x2(ldSharedU16(sz_a));
+        zn[ns] = .{ fmaF32(g_end, z[0] * s_old, delta[ns][half * 2]), fmaF32(g_end, z[1] * s_old, delta[ns][half * 2 + 1]) };
+        mx = @max(mx, @max(@abs(zn[ns][0]), @abs(zn[ns][1])));
+    }
+    mx = @max(mx, shflXorF32(mx, 1));
+    mx = @max(mx, shflXorF32(mx, 2));
+    const sf_new: u8 = if (mx > 1.0e-30) cvtUe8m0Rp(mx * (1.0 / 448.0)) else 0;
+    const inv_new = ue8m0ToInvF32(sf_new);
+    inline for (0..4) |ns| stSharedU16(smZ1dMxfp8Addr(sm_z, r_loc, (wn >> 1) + @as(u32, @intCast(ns)) * 4 + tid_g), packE4m3x2(zn[ns][0] * inv_new, zn[ns][1] * inv_new));
+    if (tid_g == 0) stSharedU8(sf_addr, sf_new);
+}
+
+/// Fused single-pass Tensor-Core 2D RTRL advance on MXFP8 `Z_2D`: `Z2d[bh] <- mxfp8(G_end[bh]*Z2d[bh] + A_end[bh]^T @ W_rtrl[bh])`.
+export fn rtrl_q2d_fused_advance_mxfp8(
+    noalias A_end_f32: [*]addrspace(.global) const f32,
+    noalias W_rtrl_bf16: [*]addrspace(.global) const u16,
+    noalias G_end_f32: [*]addrspace(.global) const f32,
+    noalias z2d_e4m3: [*]addrspace(.global) u8,
+    noalias z2d_sf: [*]addrspace(.global) u8,
+    n_ch: u32,
+    ch_idx: u32,
+    M_h: u32,
+    D: u32,
+) callconv(.nvptx_kernel) void {
+    const col_blk = ctaidX() * 64; const row_blk = ctaidY() * 32; const bh = ctaidZ();
+    const tid = tidX(); const warp = tid >> 5; const lane = tid & 31;
+    const wm = (warp >> 1) * 16; const wn = (warp & 1) * 32;
+    const grp = lane >> 2; const tid_g = lane & 3;
+    const r0_loc = wm + grp; const r1_loc = r0_loc + 8;
+    const r0_g = row_blk + r0_loc; const r1_g = row_blk + r1_loc;
+    const d4: u32 = 4 * D; const d4_u: u64 = d4; const d4_sf: u64 = d4 >> 5; const mh_u: u64 = M_h;
+    const Z_ptr: u64 = @intFromPtr(z2d_e4m3) + @as(u64, bh) * mh_u * d4_u;
+    const ge_base: usize = (@as(usize, bh) * @as(usize, n_ch) + @as(usize, ch_idx)) * @as(usize, M_h);
+    const g_end0: f32 = if (r0_g < M_h) G_end_f32[ge_base + r0_g] else 0.0;
+    const g_end1: f32 = if (r1_g < M_h) G_end_f32[ge_base + r1_g] else 0.0;
+
+    const smA = smemPtrU32(&sm_rtrl1d_buf); const smB = smA + 2048; const sm_z = smA + 6144; const sm_sf = sm_z + 2048;
+    const ar_l = tid >> 2; const ac_l = tid & 3;
+    const ae_base: usize = (@as(usize, bh) * @as(usize, n_ch) * 32 + ar_l) * @as(usize, M_h);
+    var av: [4]u32 = undefined;
+    inline for (0..4) |p| {
+        const m0 = row_blk + ac_l * 8 + @as(u32, @intCast(p)) * 2;
+        av[p] = packBf16x2(if (m0 < M_h) A_end_f32[ae_base + m0] else 0.0, if (m0 + 1 < M_h) A_end_f32[ae_base + m0 + 1] else 0.0);
+    }
+    stSharedV4U32(smA + ar_l * 64 + (ac_l ^ ((ar_l >> 1) & 3)) * 16, av);
+
+    const w_ptr: u64 = @intFromPtr(W_rtrl_bf16) + @as(u64, bh) * 32 * d4_u * 2;
+    inline for (0..2) |it| {
+        const idx = tid + @as(u32, @intCast(it)) * 128;
+        const wr = idx >> 3; const wc = idx & 7;
+        cpAsync16(smB + wr * 128 + (wc ^ (wr & 7)) * 16, w_ptr + (@as(u64, wr) * d4_u + @as(u64, col_blk + wc * 8)) * 2, 16);
+    }
+    const z_rg = row_blk + ar_l; const z_cg = col_blk + ac_l * 16;
+    const z_valid = z_rg < M_h and z_cg < d4;
+    const z_sm_off = sm_z + ar_l * 64 + (ac_l ^ ((ar_l >> 1) & 3)) * 16;
+    cpAsync16(z_sm_off, Z_ptr + @as(u64, if (z_valid) z_rg else 0) * d4_u + @as(u64, if (z_valid) z_cg else 0), if (z_valid) 16 else 0);
+    cpAsyncCommit();
+    const sf_rg = row_blk + (tid >> 1); const sf_kb = (col_blk >> 5) + (tid & 1);
+    const sf_valid = tid < 64 and sf_rg < M_h and sf_kb < (d4 >> 5);
+    if (tid < 64) stSharedU8(sm_sf + tid, if (sf_valid) z2d_sf[@intCast(@as(u64, bh) * mh_u * d4_sf + @as(u64, sf_rg) * d4_sf + sf_kb)] else 0);
+    cpAsyncWait(0);
+    barSync();
+
+    var delta: [4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
+    tileMma32x64Bf16(&delta, smA, smB, wm, wn, lane);
+    rtrl2dUpdateRowMxfp8(0, g_end0, sm_z, sm_sf, r0_loc, wn, tid_g, delta);
+    rtrl2dUpdateRowMxfp8(1, g_end1, sm_z, sm_sf, r1_loc, wn, tid_g, delta);
+    barSync();
+    if (z_valid) stGlobalV4U32(Z_ptr + @as(u64, z_rg) * d4_u + @as(u64, z_cg), ldSharedV4U32(z_sm_off));
+    if (sf_valid) z2d_sf[@intCast(@as(u64, bh) * mh_u * d4_sf + @as(u64, sf_rg) * d4_sf + sf_kb)] = ldSharedU8(sm_sf + tid);
 }

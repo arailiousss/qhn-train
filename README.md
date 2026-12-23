@@ -3,19 +3,19 @@
 [![CI](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml/badge.svg)](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml)
 
 **Pure-Zig production continual pretraining & Blackwell `MXFP8` training harness for [`quaternion-householder-network`](https://github.com/arailiousss/quaternion-householder-network).**  
-Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core edits, and a hard **`<= 3,500` Zig LoC** complexity ceiling (currently **`3,484 / 3,500` LoC**).
+Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core edits, and a hard **`<= 3,500` Zig LoC** complexity ceiling (currently **`3,486 / 3,500` LoC**).
 
 ---
 
 ## Capabilities
 
 - **Blackwell Native `MXFP8` Training Backend (`--precision mxfp8`, `sm_120a` / `sm_100a`):**
-  - Combines `cuBLASLt` `VEC32_UE8M0` linear projections (`W_in`, `W_out`, `E`) with 64-bit/32-bit vectorized `quant_mxfp8_bf16` (`24` regs, `0` spills), once-per-step cached `MXFP8` weights (`W_N` + `W_T`), and `MXFP8` `Z_1D` RTRL (`rtrl_q1d_fused_update_mxfp8`, `135` regs, `0` spills), while reusing `qhn`'s exact `1D` Cayley, `2D` Compact WY (`BF16`), `2D` RTRL (`BF16`), and `Resolvent Muon` (`FP16` SYRK) unchanged.
+  - Combines `cuBLASLt` `VEC32_UE8M0` linear projections (`W_in`, `W_out`, `E`) with 64-bit/32-bit vectorized `quant_mxfp8_bf16` (`24` regs, `0` spills), once-per-step cached `MXFP8` weights (`W_N` + `W_T`), `MXFP8` `Z_1D` RTRL (`rtrl_q1d_fused_update_mxfp8`, `135` regs, `0` spills), and `MXFP8` `Z_2D` RTRL (`rtrl_q2d_{grad,az,fused_advance}_mxfp8`, `48`/`64`/`48` regs, `0` spills), while reusing `qhn`'s exact `1D` Cayley, `2D` Compact WY (`BF16`), and `Resolvent Muon` (`FP16` SYRK) unchanged.
   - **Measured RTX 5090 (`T4`, `2048xL32xM256`, `516.8M` params, `ReleaseFast`, live `nvidia-smi` power):**
     - Lossless `BF16` (`B=32 C=128 K=8`): `26.8 kB/s` (`~51.8 B/J`), `9.1 GiB` `.qstate`
-    - Blackwell `MXFP8` (`B=32 C=128 K=8`): **`39.3 kB/s` (`+46.6%`)**, **`80.8 B/J`**, `6.2 GiB` `.qstate`
-    - Blackwell `MXFP8` (`B=48 C=128 K=8`): **`39.9 kB/s` (`+48.9%`)**, **`81.7 B/J`** (`500 W`)
-    - Blackwell `MXFP8` (`B=32 C=256 K=4`): **`40.6 kB/s` (`+51.5%`)**, **`82.9 B/J` (`+60.0%` vs `BF16`)**, `0.00e0` exact `.qstate` save/resume parity.
+    - Blackwell `MXFP8` (`B=32 C=128 K=8`): **`40.4 kB/s` (`+50.7%`)**, `5.7 GiB` `.qstate` (`21.3 GiB` VRAM)
+    - Blackwell `MXFP8` (`B=48 C=128 K=8`): **`40.3 kB/s` (`+50.4%`)**, `7.5 GiB` `.qstate` (`27.3 GiB` VRAM)
+    - Blackwell `MXFP8` (`B=32 C=256 K=4`): **`43.0 kB/s` (`+60.4%`)**, **`83.2 B/J` (`+60.6%` vs `BF16`)**, `5.7 GiB` `.qstate` (`29.5 GiB` VRAM), `0.00e0` exact `.qstate` save/resume parity.
   - Auto-disables cleanly on pure CPU (`-Dcuda=false`) and Ampere (`-Dgpu-arch=sm_86`) builds with zero `cuBLASLt` dependency.
 - **Pure-Zig Streaming Corpus Packer (`qhn-train pack`):**
   - Natively reads **Apache Parquet** (`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`; `DATA_PAGE` v1/v2; `PLAIN`, `RLE_DICTIONARY`, `DELTA_LENGTH_BYTE_ARRAY`), **JSONL** (plain, `.gz`, `.zst`), and raw UTF-8 text — **zero Python, zero external libraries**.
@@ -54,13 +54,13 @@ zig build test
 
 ---
 
-## Architecture & LoC Budget (`3,484 / 3,500` LoC)
+## Architecture & LoC Budget (`3,486 / 3,500` LoC)
 
 | File | Responsibility |
 |---|---|
 | `build.zig` / `build.zig.zon` | Imports pinned `qhn` (`v0.1.0`), auto-enables `mxfp8.cubin` + `cuBLASLt` on Blackwell |
-| `src/mxfp8_kernels.zig` | Pure-Zig `sm_120a` PTX kernels: `quant_mxfp8_bf16` & `rtrl_q1d_fused_update_mxfp8` (`0` spills) |
-| `src/mxfp8.zig` | `cuBLASLt VEC32_UE8M0` linear GEMM + `MXFP8 Z_1D` RTRL + CUDA-graph `stepBatchTiles` |
+| `src/mxfp8_kernels.zig` | Pure-Zig `sm_120a` PTX kernels: `quant_mxfp8_bf16`, `1D` & `2D` `MXFP8` RTRL (`0` spills) |
+| `src/mxfp8.zig` | `cuBLASLt VEC32_UE8M0` linear GEMM + `1D`/`2D` `MXFP8` RTRL + CUDA-graph `stepBatchTiles` |
 | `src/pack.zig` | Pure-Zig Parquet (`UNCOMPRESSED`/`SNAPPY`/`GZIP`/`ZSTD`) & JSONL/text → `bin+idx` packer |
 | `src/corpus.zig` | Multi-domain weighted positional `bin+idx` streamer + deterministic lane cursors |
 | `src/state.zig` | Atomic `.safetensors` + chunked `.qstate` (`BF16`/`MXFP8`) continual state + rotation ring |

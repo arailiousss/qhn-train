@@ -29,14 +29,7 @@ pub const QStateHeader = extern struct {
     best_val_bpb: f64 = 1.0e9,
 };
 
-pub fn atomicSaveWeights(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    lay: qhn.ckpt.Layout,
-    opt_step: u64,
-    W: []const f32,
-) !void {
+pub fn atomicSaveWeights(gpa: std.mem.Allocator, io: std.Io, path: []const u8, lay: qhn.ckpt.Layout, opt_step: u64, W: []const f32) !void {
     const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
     defer gpa.free(tmp);
     try qhn.ckpt.saveWeights(gpa, io, tmp, lay, opt_step, W, null);
@@ -94,14 +87,7 @@ pub fn qstatePathAlloc(gpa: std.mem.Allocator, ckpt_path: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}.qstate", .{base});
 }
 
-fn dumpDevRegion(
-    io: std.Io,
-    file: std.Io.File,
-    eng: *const qhn.gpu.GpuEngine,
-    d_ptr: qhn.cuda.CUdeviceptr,
-    total_bytes: usize,
-    stage: []u8,
-) !void {
+fn dumpDevRegion(io: std.Io, file: std.Io.File, eng: *const qhn.gpu.GpuEngine, d_ptr: qhn.cuda.CUdeviceptr, total_bytes: usize, stage: []u8) !void {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     var off: usize = 0;
     while (off < total_bytes) {
@@ -113,15 +99,7 @@ fn dumpDevRegion(
     }
 }
 
-fn loadDevRegion(
-    io: std.Io,
-    file: std.Io.File,
-    file_off: *u64,
-    eng: *const qhn.gpu.GpuEngine,
-    d_ptr: qhn.cuda.CUdeviceptr,
-    total_bytes: usize,
-    stage: []u8,
-) !void {
+fn loadDevRegion(io: std.Io, file: std.Io.File, file_off: *u64, eng: *const qhn.gpu.GpuEngine, d_ptr: qhn.cuda.CUdeviceptr, total_bytes: usize, stage: []u8) !void {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     var off: usize = 0;
     while (off < total_bytes) {
@@ -134,45 +112,18 @@ fn loadDevRegion(
     }
 }
 
-pub fn saveContinualState(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    qstate_path: []const u8,
-    eng: *const qhn.gpu.GpuEngine,
-    mod: *const qhn.gpu.GpuModel,
-    opt: *const qhn.optim.MuonOptimizer,
-    mx: ?*const mxfp8.Mxfp8Runner,
-    d_batch_state: qhn.cuda.CUdeviceptr,
-    B: u32,
-    blender: *const corpus.CorpusBlender,
-    total_bytes: u64,
-    best_val_bpb: f64,
-) !void {
+pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []const u8, eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, opt: *const qhn.optim.MuonOptimizer, mx: ?*const mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, blender: *const corpus.CorpusBlender, total_bytes: u64, best_val_bpb: f64) !void {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     eng.sync();
-
-    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{qstate_path});
-    defer gpa.free(tmp);
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{qstate_path}); defer gpa.free(tmp);
     const file = try std.Io.Dir.cwd().createFile(io, tmp, .{ .truncate = true });
-    errdefer {
-        file.close(io);
-        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-    }
+    errdefer { file.close(io); std.Io.Dir.cwd().deleteFile(io, tmp) catch {}; }
 
     const lay = mod.lay;
-    const rtrl_mode: u32 = if (mxfp8.enabled and mx != null) 2 else if (mod.use_rtrl) 1 else 0;
+    const rtrl_mode: u32 = if (mxfp8.enabled and mx != null) 3 else if (mod.use_rtrl) 1 else 0;
     const hdr = QStateHeader{
-        .D = @intCast(lay.D),
-        .L = @intCast(lay.L),
-        .M = @intCast(lay.M),
-        .B = B,
-        .n_lanes = @intCast(blender.lanes.len),
-        .has_rtrl = rtrl_mode,
-        .has_muon = 1,
-        .opt_step = mod.opt_step,
-        .total_bytes = total_bytes,
-        .rng_state = blender.rng_state,
-        .best_val_bpb = best_val_bpb,
+        .D = @intCast(lay.D), .L = @intCast(lay.L), .M = @intCast(lay.M), .B = B, .n_lanes = @intCast(blender.lanes.len),
+        .has_rtrl = rtrl_mode, .has_muon = 1, .opt_step = mod.opt_step, .total_bytes = total_bytes, .rng_state = blender.rng_state, .best_val_bpb = best_val_bpb,
     };
     try file.writeStreamingAll(io, std.mem.asBytes(&hdr));
     try file.writeStreamingAll(io, std.mem.sliceAsBytes(blender.lanes));
@@ -183,12 +134,13 @@ pub fn saveContinualState(
 
     const b_u: usize = B;
     try dumpDevRegion(io, file, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
-    if (rtrl_mode == 2) {
+    if (rtrl_mode == 3) {
         if (comptime mxfp8.enabled) {
             const r = mx.?;
             try dumpDevRegion(io, file, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
             try dumpDevRegion(io, file, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16), stage);
+            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D, stage);
+            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d_sf, lay.n2d() * qhn.ckpt.H_2D * b_u * lay.mHead() * (lay.D >> 3), stage);
         }
     } else if (rtrl_mode == 1) {
         const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
@@ -213,18 +165,7 @@ pub const RestoredMeta = struct {
     best_val_bpb: f64 = 1.0e9,
 };
 
-pub fn loadContinualState(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    qstate_path: []const u8,
-    eng: *const qhn.gpu.GpuEngine,
-    mod: *qhn.gpu.GpuModel,
-    opt: *qhn.optim.MuonOptimizer,
-    mx: ?*mxfp8.Mxfp8Runner,
-    d_batch_state: qhn.cuda.CUdeviceptr,
-    B: u32,
-    blender: *corpus.CorpusBlender,
-) !RestoredMeta {
+pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []const u8, eng: *const qhn.gpu.GpuEngine, mod: *qhn.gpu.GpuModel, opt: *qhn.optim.MuonOptimizer, mx: ?*mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, blender: *corpus.CorpusBlender) !RestoredMeta {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     const file = std.Io.Dir.cwd().openFile(io, qstate_path, .{}) catch return .{};
     defer file.close(io);
@@ -237,7 +178,7 @@ pub fn loadContinualState(
     if (!std.mem.eql(u8, &hdr.magic, &QSTATE_MAGIC) or hdr.version != QSTATE_VERSION) return error.InvalidQState;
 
     const lay = mod.lay;
-    const expect_rtrl: u32 = if (mxfp8.enabled and mx != null) 2 else if (mod.use_rtrl) 1 else 0;
+    const expect_rtrl: u32 = if (mxfp8.enabled and mx != null) 3 else if (mod.use_rtrl) 1 else 0;
     if (hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.B != B or hdr.n_lanes != blender.lanes.len or hdr.has_rtrl != expect_rtrl) {
         std.debug.print("[qhn-train] qstate shape/precision mismatch (saved {d}xL{d}xM{d} B={d} rtrl={d}, active {d}xL{d}xM{d} B={d} rtrl={d}); starting fresh H_t/Z/Muon\n", .{
             hdr.D, hdr.L, hdr.M, hdr.B, hdr.has_rtrl, lay.D, lay.L, lay.M, B, expect_rtrl,
@@ -257,12 +198,13 @@ pub fn loadContinualState(
 
     const b_u: usize = B;
     try loadDevRegion(io, file, &off, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
-    if (expect_rtrl == 2) {
+    if (expect_rtrl == 3) {
         if (comptime mxfp8.enabled) {
             const r = mx.?;
             try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
             try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16), stage);
+            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D, stage);
+            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d_sf, lay.n2d() * qhn.ckpt.H_2D * b_u * lay.mHead() * (lay.D >> 3), stage);
         }
     } else if (expect_rtrl == 1) {
         const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);

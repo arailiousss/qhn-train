@@ -54,21 +54,13 @@ pub fn main(init: std.process.Init) !void {
         defer inputs.deinit(gpa);
         var opts = qt.pack.PackOptions{};
         while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--column")) {
-                opts.column = args.next() orelse return error.MissingArgument;
-            } else if (std.mem.eql(u8, arg, "--min-bytes")) {
-                opts.min_bytes = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, arg, "--max-bytes")) {
-                opts.max_bytes = try parseByteSize(args.next() orelse return error.MissingArgument);
-            } else if (std.mem.eql(u8, arg, "--no-dedup")) {
-                opts.dedup = false;
-            } else if (std.mem.eql(u8, arg, "--chunk-bytes")) {
-                opts.chunk_text_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument));
-            } else if (std.mem.startsWith(u8, arg, "--")) {
-                return error.UnknownFlag;
-            } else {
-                try inputs.append(gpa, arg);
-            }
+            if (std.mem.eql(u8, arg, "--column")) opts.column = args.next() orelse return error.MissingArgument
+            else if (std.mem.eql(u8, arg, "--min-bytes")) opts.min_bytes = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, arg, "--max-bytes")) opts.max_bytes = try parseByteSize(args.next() orelse return error.MissingArgument)
+            else if (std.mem.eql(u8, arg, "--no-dedup")) opts.dedup = false
+            else if (std.mem.eql(u8, arg, "--chunk-bytes")) opts.chunk_text_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument))
+            else if (std.mem.startsWith(u8, arg, "--")) return error.UnknownFlag
+            else try inputs.append(gpa, arg);
         }
         if (inputs.items.len == 0) return error.MissingArgument;
         var sw = try qt.pack.ShardWriter.init(gpa, io, out_prefix, opts);
@@ -89,52 +81,29 @@ pub fn main(init: std.process.Init) !void {
         var out_dir: ?[]const u8 = null;
         var cfg = qt.loop.TrainConfig{ .ckpt_path = ckpt_path, .data_spec = "", .out_dir = "" };
         while (args.next()) |flag| {
-            if (std.mem.eql(u8, flag, "--data")) {
-                data_spec = args.next() orelse return error.MissingArgument;
-            } else if (std.mem.eql(u8, flag, "--val")) {
-                cfg.val_spec = args.next() orelse return error.MissingArgument;
-            } else if (std.mem.eql(u8, flag, "--out-dir")) {
-                out_dir = args.next() orelse return error.MissingArgument;
-            } else if (std.mem.eql(u8, flag, "--steps")) {
-                cfg.steps = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--max-bytes")) {
-                cfg.max_bytes = try parseByteSize(args.next() orelse return error.MissingArgument);
-            } else if (std.mem.eql(u8, flag, "--batch")) {
-                cfg.B = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--tile")) {
-                cfg.C = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--accum")) {
-                cfg.K = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--lr")) {
-                cfg.lr = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgument);
-            } else if (std.mem.eql(u8, flag, "--wd")) {
-                cfg.wd = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgument);
-            } else if (std.mem.eql(u8, flag, "--seed")) {
-                cfg.seed = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--log-every")) {
-                cfg.log_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--save-every")) {
-                cfg.save_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--val-every")) {
-                cfg.val_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--val-bytes")) {
-                cfg.val_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument));
-            } else if (std.mem.eql(u8, flag, "--keep-last")) {
-                cfg.keep_last = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgument, 10);
-            } else if (std.mem.eql(u8, flag, "--precision")) {
+            if (std.mem.eql(u8, flag, "--data")) data_spec = args.next() orelse return error.MissingArgument
+            else if (std.mem.eql(u8, flag, "--val")) cfg.val_spec = args.next() orelse return error.MissingArgument
+            else if (std.mem.eql(u8, flag, "--out-dir")) out_dir = args.next() orelse return error.MissingArgument
+            else if (std.mem.eql(u8, flag, "--steps")) cfg.steps = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--max-bytes")) cfg.max_bytes = try parseByteSize(args.next() orelse return error.MissingArgument)
+            else if (std.mem.eql(u8, flag, "--batch")) cfg.B = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--tile")) cfg.C = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--accum")) cfg.K = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--lr")) cfg.lr = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgument)
+            else if (std.mem.eql(u8, flag, "--wd")) cfg.wd = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgument)
+            else if (std.mem.eql(u8, flag, "--seed")) cfg.seed = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--log-every")) cfg.log_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--save-every")) cfg.save_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--val-every")) cfg.val_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--val-bytes")) cfg.val_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument))
+            else if (std.mem.eql(u8, flag, "--keep-last")) cfg.keep_last = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgument, 10)
+            else if (std.mem.eql(u8, flag, "--precision")) {
                 const p_s = args.next() orelse return error.MissingArgument;
-                if (std.mem.eql(u8, p_s, "bf16")) {
-                    cfg.precision = .bf16;
-                } else if (std.mem.eql(u8, p_s, "mxfp8")) {
-                    cfg.precision = .mxfp8;
-                } else return error.InvalidPrecision;
-            } else if (std.mem.eql(u8, flag, "--pack-docs")) {
-                cfg.reset_on_doc = false;
-            } else if (std.mem.eql(u8, flag, "--resume")) {
-                cfg.resume_latest = true;
-            } else if (std.mem.eql(u8, flag, "--fresh-state")) {
-                cfg.fresh_state = true;
-            } else return error.UnknownFlag;
+                cfg.precision = if (std.mem.eql(u8, p_s, "bf16")) .bf16 else if (std.mem.eql(u8, p_s, "mxfp8")) .mxfp8 else return error.InvalidPrecision;
+            } else if (std.mem.eql(u8, flag, "--pack-docs")) cfg.reset_on_doc = false
+            else if (std.mem.eql(u8, flag, "--resume")) cfg.resume_latest = true
+            else if (std.mem.eql(u8, flag, "--fresh-state")) cfg.fresh_state = true
+            else return error.UnknownFlag;
         }
         cfg.data_spec = data_spec orelse return error.MissingDataSpec;
         cfg.out_dir = out_dir orelse return error.MissingOutDir;
@@ -180,16 +149,11 @@ pub fn main(init: std.process.Init) !void {
         const p_ha = args.next() orelse return error.MissingArgument;
         const p_hb = args.next() orelse return error.MissingArgument;
         const out_path = args.next() orelse return error.MissingArgument;
-        var la = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_la, true);
-        defer la.deinit(gpa);
-        var lb = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_lb, true);
-        defer lb.deinit(gpa);
-        var ha = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_ha, true);
-        defer ha.deinit(gpa);
-        var hb = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_hb, true);
-        defer hb.deinit(gpa);
-        var dst = try qhn.expand.expandBlockDiagVH(gpa, &la, &lb, &ha, &hb);
-        defer dst.deinit(gpa);
+        var la = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_la, true); defer la.deinit(gpa);
+        var lb = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_lb, true); defer lb.deinit(gpa);
+        var ha = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_ha, true); defer ha.deinit(gpa);
+        var hb = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_hb, true); defer hb.deinit(gpa);
+        var dst = try qhn.expand.expandBlockDiagVH(gpa, &la, &lb, &ha, &hb); defer dst.deinit(gpa);
         try qt.state.atomicSaveWeights(gpa, io, out_path, dst.lay, dst.opt_step, dst.W);
         std.debug.print("expand 4:1 -> {s} ({d}xL{d}xM{d}, {d} params)\n", .{ out_path, dst.lay.D, dst.lay.L, dst.lay.M, dst.lay.n_total });
     } else if (std.mem.eql(u8, cmd, "merge")) {
