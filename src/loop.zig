@@ -1,0 +1,243 @@
+//! Production continual pretraining loop (`src/loop.zig`).
+//!
+//! Features:
+//! - Multi-domain weighted streaming (`CorpusBlender`, zero full-file RAM load)
+//! - Exact document-boundary lane resets (`mod.resetLane`) or continuous packing
+//! - Periodic atomic `.safetensors` + `.qstate` checkpoints (`--save-every`, `--keep-last`)
+//! - Zero-contamination multi-domain `--val-every` + automatic `best.safetensors`
+//! - Graceful `SIGINT`/`SIGTERM` atomic flush before exit (zero libc on Linux)
+
+const std = @import("std");
+const builtin = @import("builtin");
+const qhn = @import("qhn");
+const corpus = @import("corpus.zig");
+const state = @import("state.zig");
+const eval = @import("eval.zig");
+
+var stop_requested = std.atomic.Value(bool).init(false);
+
+fn handleStopSignal(_: std.os.linux.SIG) callconv(.c) void {
+    stop_requested.store(true, .release);
+}
+
+fn installSignalHandlers() void {
+    if (builtin.os.tag != .linux) return;
+    stop_requested.store(false, .release);
+    var act: std.os.linux.Sigaction = .{
+        .handler = .{ .handler = handleStopSignal },
+        .mask = std.os.linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = std.os.linux.sigaction(.INT, &act, null);
+    _ = std.os.linux.sigaction(.TERM, &act, null);
+}
+
+pub const TrainConfig = struct {
+    ckpt_path: []const u8,
+    data_spec: []const u8,
+    val_spec: ?[]const u8 = null,
+    out_dir: []const u8,
+    steps: u64 = 0, // 0 = unlimited unless max_bytes > 0
+    max_bytes: u64 = 0,
+    B: u32 = 16,
+    C: u32 = 128,
+    K: u32 = 1,
+    lr: f32 = qhn.optim.CANONICAL_LR,
+    wd: f32 = qhn.optim.CANONICAL_WD,
+    seed: u64 = 2026,
+    log_every: u64 = 50,
+    save_every: u64 = 1000,
+    val_every: u64 = 500,
+    val_bytes: usize = 131072,
+    keep_last: usize = 3,
+    reset_on_doc: bool = true,
+    resume_latest: bool = false,
+    fresh_state: bool = false,
+};
+
+fn appendMetricsLine(io: std.Io, path: []const u8, line: []const u8) void {
+    const file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch return;
+    defer file.close(io);
+    const end = (file.stat(io) catch return).size;
+    file.writePositionalAll(io, line, end) catch {};
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
+    if (!qhn.build_options.enable_cuda) {
+        std.debug.print("qhn-train train requires a CUDA build (omit -Dcuda=false).\n", .{});
+        return error.CudaDisabled;
+    }
+    if (cfg.B == 0) return error.InvalidBatch;
+    if (cfg.C < qhn.gpu.C_CHUNK or (cfg.C % qhn.gpu.C_CHUNK) != 0) return error.InvalidTile;
+    if (cfg.K == 0) return error.InvalidAccum;
+
+    try std.Io.Dir.cwd().createDirPath(io, cfg.out_dir);
+    const latest_ckpt = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{cfg.out_dir});
+    defer gpa.free(latest_ckpt);
+    const latest_qs = try std.fmt.allocPrint(gpa, "{s}/latest.qstate", .{cfg.out_dir});
+    defer gpa.free(latest_qs);
+    const best_ckpt = try std.fmt.allocPrint(gpa, "{s}/best.safetensors", .{cfg.out_dir});
+    defer gpa.free(best_ckpt);
+    const metrics_path = try std.fmt.allocPrint(gpa, "{s}/metrics.jsonl", .{cfg.out_dir});
+    defer gpa.free(metrics_path);
+
+    const load_path = if (cfg.resume_latest and fileExists(io, latest_ckpt)) latest_ckpt else cfg.ckpt_path;
+    const load_qs = try state.qstatePathAlloc(gpa, load_path);
+    defer gpa.free(load_qs);
+
+    var m = try qhn.cpu.CpuModel.loadCkpt(gpa, io, load_path, true);
+    defer m.deinit(gpa);
+
+    const data_specs = try corpus.parseDomainSpecs(gpa, cfg.data_spec);
+    defer gpa.free(data_specs);
+    const val_specs = if (cfg.val_spec) |vs| try corpus.parseDomainSpecs(gpa, vs) else null;
+    defer if (val_specs) |vs| gpa.free(vs);
+
+    const KC: usize = @as(usize, cfg.K) * @as(usize, cfg.C);
+    var blender = try corpus.CorpusBlender.init(gpa, io, data_specs, cfg.B, cfg.seed, KC, cfg.reset_on_doc);
+    defer blender.deinit();
+
+    const tile_T: usize = @as(usize, cfg.B) * @as(usize, cfg.C);
+    const T: usize = tile_T * @as(usize, cfg.K);
+    const extra_perm: usize = if (KC > 4096) (T - @as(usize, cfg.B) * 4096) * 12 else 0;
+    var eng = qhn.gpu.GpuEngine.init(
+        qhn.gpu.estimatePermBytes(m.lay, cfg.B, 4) + extra_perm,
+        qhn.gpu.estimateWorkBytes(m.lay, cfg.B, cfg.C, true),
+    );
+    defer eng.deinit();
+
+    var mod = qhn.gpu.GpuModel.initFromCpu(&eng, &m);
+    mod.enableRtrl(&eng, cfg.B);
+    _ = eng.pinPersistentInL2();
+
+    var opt = try qhn.optim.MuonOptimizer.init(gpa, &eng, m.lay, T);
+    defer opt.deinit();
+
+    const d_bst = mod.allocBatchState(&eng, cfg.B);
+    var total_bytes: u64 = 0;
+    var best_val_bpb: f64 = 1.0e9;
+
+    if (!cfg.fresh_state and fileExists(io, load_qs)) {
+        const meta = try state.loadContinualState(gpa, io, load_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender);
+        total_bytes = meta.total_bytes;
+        best_val_bpb = meta.best_val_bpb;
+        if (meta.restored) {
+            std.debug.print("[qhn-train] resumed exact continual state from {s} (opt_step={d}, bytes={d}, best_val={d:.4})\n", .{
+                load_qs, mod.opt_step, total_bytes, best_val_bpb,
+            });
+        }
+    }
+
+    const seq = try gpa.alloc(i16, T);
+    defer gpa.free(seq);
+    const tgt = try gpa.alloc(i32, T);
+    defer gpa.free(tgt);
+    const resets = try gpa.alloc(bool, cfg.B);
+    defer gpa.free(resets);
+    const val_res = if (val_specs) |vs| try gpa.alloc(eval.EvalResult, vs.len) else null;
+    defer if (val_res) |vr| gpa.free(vr);
+
+    var ring = state.CheckpointRing.init(gpa, cfg.keep_last);
+    defer ring.deinit();
+
+    installSignalHandlers();
+
+    const mcfg = qhn.optim.MuonConfig{ .lr = cfg.lr, .wd = cfg.wd };
+    const t_start = std.Io.Clock.awake.now(io).nanoseconds;
+    var t_prev = t_start;
+    var bytes_since_log: u64 = 0;
+    var steps_done: u64 = 0;
+
+    std.debug.print("[qhn-train] start {s} ({d}xL{d}xM{d}, {d} params) | B={d} C={d} K={d} | lr={e:.2} wd={d:.3} | domains={d} | out={s}\n", .{
+        load_path, m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, blender.domains.len, cfg.out_dir,
+    });
+
+    while (true) {
+        if (stop_requested.load(.acquire)) {
+            std.debug.print("\n[qhn-train] signal received; flushing atomic checkpoint...\n", .{});
+            break;
+        }
+        if (cfg.steps > 0 and steps_done >= cfg.steps) break;
+        if (cfg.max_bytes > 0 and total_bytes >= cfg.max_bytes) break;
+
+        const step_bytes = try blender.fillStepTiles(cfg.B, cfg.C, cfg.K, seq, tgt, resets);
+        for (resets, 0..) |do_rst, bi| {
+            if (do_rst) mod.resetLane(&eng, d_bst, cfg.B, @intCast(bi));
+        }
+
+        steps_done += 1;
+        total_bytes += step_bytes;
+        bytes_since_log += step_bytes;
+
+        const is_last = (cfg.steps > 0 and steps_done >= cfg.steps) or (cfg.max_bytes > 0 and total_bytes >= cfg.max_bytes);
+        const want_log = (steps_done == 1) or (cfg.log_every > 0 and steps_done % cfg.log_every == 0) or is_last;
+        const want_val = (val_specs != null) and ((cfg.val_every > 0 and steps_done % cfg.val_every == 0) or is_last);
+        const want_save = (cfg.save_every > 0 and steps_done % cfg.save_every == 0);
+
+        const tel = opt.stepBatchTiles(&eng, &mod, seq, tgt, d_bst, cfg.B, cfg.C, cfg.K, mcfg, want_log);
+
+        if (want_log) {
+            const now = std.Io.Clock.awake.now(io).nanoseconds;
+            const dt_win = @max(1.0e-6, @as(f64, @floatFromInt(now - t_prev)) / 1.0e9);
+            const dt_all = @as(f64, @floatFromInt(now - t_start)) / 1.0e9;
+            const kbps = (@as(f64, @floatFromInt(bytes_since_log)) / 1024.0) / dt_win;
+            t_prev = now;
+            bytes_since_log = 0;
+
+            std.debug.print("step {d} (opt={d}) | bytes={d} | bpb={d:.4} ema={d:.4} gnorm={d:.4} | {d:.1} kB/s | t={d:.1}s\n", .{
+                steps_done, mod.opt_step, total_bytes, tel.step_bpb, tel.ema_bpb, tel.grad_norm, kbps, dt_all,
+            });
+            const jline = try std.fmt.allocPrint(gpa, "{{\"event\":\"train\",\"step\":{d},\"opt_step\":{d},\"bytes\":{d},\"bpb\":{d:.6},\"ema_bpb\":{d:.6},\"gnorm\":{d:.6},\"kbps\":{d:.2},\"elapsed_s\":{d:.2}}}\n", .{
+                steps_done, mod.opt_step, total_bytes, tel.step_bpb, tel.ema_bpb, tel.grad_norm, kbps, dt_all,
+            });
+            defer gpa.free(jline);
+            appendMetricsLine(io, metrics_path, jline);
+        }
+
+        if (want_val) {
+            eng.sync();
+            const mean_val = try eval.evalDomainsGpu(gpa, io, &eng, &mod, val_specs.?, cfg.val_bytes, val_res.?);
+            std.debug.print("[val step={d}] mean={d:.4} BPB", .{ mod.opt_step, mean_val });
+            for (val_res.?) |vr| std.debug.print(" | {s}={d:.4}", .{ vr.name, vr.bpb });
+            if (mean_val < best_val_bpb) {
+                best_val_bpb = mean_val;
+                mod.downloadWeights(&eng, m.W);
+                try state.atomicSaveWeights(gpa, io, best_ckpt, m.lay, mod.opt_step, m.W);
+                std.debug.print(" [NEW BEST]", .{});
+            }
+            std.debug.print("\n", .{});
+            const jline = try std.fmt.allocPrint(gpa, "{{\"event\":\"val\",\"opt_step\":{d},\"bytes\":{d},\"mean_val_bpb\":{d:.6},\"best_val_bpb\":{d:.6}}}\n", .{
+                mod.opt_step, total_bytes, mean_val, best_val_bpb,
+            });
+            defer gpa.free(jline);
+            appendMetricsLine(io, metrics_path, jline);
+        }
+
+        if (want_save) {
+            eng.sync();
+            mod.downloadWeights(&eng, m.W);
+            const step_ckpt = try std.fmt.allocPrint(gpa, "{s}/step_{d:0>8}.safetensors", .{ cfg.out_dir, mod.opt_step });
+            defer gpa.free(step_ckpt);
+            const step_qs = try std.fmt.allocPrint(gpa, "{s}/step_{d:0>8}.qstate", .{ cfg.out_dir, mod.opt_step });
+            defer gpa.free(step_qs);
+            try state.atomicSaveWeights(gpa, io, step_ckpt, m.lay, mod.opt_step, m.W);
+            try state.saveContinualState(gpa, io, step_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+            try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
+            try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+            try ring.recordAndPrune(io, step_ckpt);
+            std.debug.print("[save] -> {s} (+ .qstate)\n", .{step_ckpt});
+        }
+    }
+
+    // Final atomic flush to `latest.safetensors` + `latest.qstate`
+    eng.sync();
+    mod.downloadWeights(&eng, m.W);
+    try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
+    try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+    std.debug.print("[qhn-train] saved final -> {s} (opt_step={d}, total_bytes={d})\n", .{ latest_ckpt, mod.opt_step, total_bytes });
+}

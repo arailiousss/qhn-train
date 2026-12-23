@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Enforce Zig LoC ceiling (<= 3500)
+        run: |
+          loc=$(cat build.zig src/*.zig | wc -l)
+          echo "Zig LoC: $loc / 3500"
+          test "$loc" -le 3500
+
+      - name: Pure CPU build & unit tests (zero libc)
+        run: zig build -Dcuda=false && zig build test -Dcuda=false --summary all

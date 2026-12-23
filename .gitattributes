@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.safetensors binary
+*.qstate binary
+*.bin binary
+*.idx binary
