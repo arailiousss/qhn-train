@@ -10,7 +10,7 @@ fn printUsage() void {
         \\  pack   <out_prefix> <input...> [--column text] [--min-bytes 64] [--max-bytes 0] [--no-dedup] [--chunk-bytes 0]
         \\  train  <ckpt.safetensors> --data <spec> --out-dir <dir> [--val <spec>] [--steps N] [--max-bytes N]
         \\         [--batch B] [--tile C] [--accum K] [--lr F] [--wd F] [--seed U] [--log-every N]
-        \\         [--save-every N] [--val-every N] [--val-bytes N] [--keep-last N] [--pack-docs] [--resume] [--fresh-state]
+        \\         [--save-every N] [--val-every N] [--val-bytes N] [--keep-last N] [--precision bf16|mxfp8] [--pack-docs] [--resume] [--fresh-state]
         \\  eval   <ckpt.safetensors> --val <spec> [--val-bytes 131072] [--cpu]
         \\  expand <lo_a> <lo_b> <hi_a> <hi_b> <out.safetensors>
         \\  merge  <out.safetensors> <ckpt0> <ckpt1> [...] [--weights w0,w1,...] [--slerp t]
@@ -121,6 +121,13 @@ pub fn main(init: std.process.Init) !void {
                 cfg.val_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument));
             } else if (std.mem.eql(u8, flag, "--keep-last")) {
                 cfg.keep_last = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgument, 10);
+            } else if (std.mem.eql(u8, flag, "--precision")) {
+                const p_s = args.next() orelse return error.MissingArgument;
+                if (std.mem.eql(u8, p_s, "bf16")) {
+                    cfg.precision = .bf16;
+                } else if (std.mem.eql(u8, p_s, "mxfp8")) {
+                    cfg.precision = .mxfp8;
+                } else return error.InvalidPrecision;
             } else if (std.mem.eql(u8, flag, "--pack-docs")) {
                 cfg.reset_on_doc = false;
             } else if (std.mem.eql(u8, flag, "--resume")) {

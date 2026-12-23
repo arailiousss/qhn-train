@@ -6,6 +6,7 @@ pub const pack = @import("pack.zig");
 pub const corpus = @import("corpus.zig");
 pub const state = @import("state.zig");
 pub const eval = @import("eval.zig");
+pub const mxfp8 = @import("mxfp8.zig");
 pub const loop = @import("loop.zig");
 
 test "Snappy block decompression (literals + overlapping back-copy)" {
@@ -314,4 +315,77 @@ test "GPU continual .qstate exact save/resume parity" {
     var max_diff: f32 = 0.0;
     for (m_cont.W, m_split.W) |a, b| max_diff = @max(max_diff, @abs(a - b));
     try std.testing.expect(max_diff < 1.0e-5);
+}
+
+test "GPU Blackwell MXFP8 exact .qstate resume parity and BF16 step equivalence" {
+    if (!mxfp8.enabled) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    const unit = "Blackwell MXFP8 E4M3 UE8M0 Quaternion Householder continual resume parity test! ";
+    var txt_buf: [unit.len * 16]u8 = undefined;
+    for (0..16) |i| @memcpy(txt_buf[i * unit.len ..][0..unit.len], unit);
+    const data_p = try std.fmt.allocPrint(gpa, "{s}/mx.txt", .{dir_path});
+    defer gpa.free(data_p);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, data_p, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, &txt_buf);
+    }
+
+    var base = try qhn.cpu.CpuModel.initRandom(gpa, 64, 4, 16, 123);
+    defer base.deinit(gpa);
+    const ckpt_p = try std.fmt.allocPrint(gpa, "{s}/base.safetensors", .{dir_path});
+    defer gpa.free(ckpt_p);
+    try state.atomicSaveWeights(gpa, io, ckpt_p, base.lay, 0, base.W);
+
+    const dir_bf16 = try std.fmt.allocPrint(gpa, "{s}/bf16", .{dir_path});
+    defer gpa.free(dir_bf16);
+    const dir_mx_c = try std.fmt.allocPrint(gpa, "{s}/mx_cont", .{dir_path});
+    defer gpa.free(dir_mx_c);
+    const dir_mx_s = try std.fmt.allocPrint(gpa, "{s}/mx_split", .{dir_path});
+    defer gpa.free(dir_mx_s);
+
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_bf16, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .bf16 });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_c, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8 });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_p, .out_dir = dir_mx_s, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 55, .log_every = 100, .save_every = 100, .precision = .mxfp8, .resume_latest = true });
+
+    const p_bf = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_bf16});
+    defer gpa.free(p_bf);
+    const p_mc = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_mx_c});
+    defer gpa.free(p_mc);
+    const p_ms = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_mx_s});
+    defer gpa.free(p_ms);
+
+    var m_bf = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_bf, true);
+    defer m_bf.deinit(gpa);
+    var m_mc = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_mc, true);
+    defer m_mc.deinit(gpa);
+    var m_ms = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_ms, true);
+    defer m_ms.deinit(gpa);
+
+    // 1. Exact MXFP8 continual .qstate resume parity
+    var max_resume_diff: f32 = 0.0;
+    for (m_mc.W, m_ms.W) |a, b| max_resume_diff = @max(max_resume_diff, @abs(a - b));
+    try std.testing.expect(max_resume_diff < 1.0e-5);
+
+    // 2. High cosine parity between MXFP8 and lossless BF16 weight updates (4 Polar Express-5 steps)
+    var dot: f64 = 0.0;
+    var n1: f64 = 0.0;
+    var n2: f64 = 0.0;
+    for (base.W, m_bf.W, m_mc.W) |w0, wb, wm| {
+        const db: f64 = wb - w0;
+        const dm: f64 = wm - w0;
+        dot += db * dm;
+        n1 += db * db;
+        n2 += dm * dm;
+    }
+    const cos_upd = dot / (@sqrt(n1) * @sqrt(n2) + 1.0e-12);
+    std.debug.print("[mxfp8 test] resume_max_diff={e:.2} 4step_update_cos={d:.5}\n", .{ max_resume_diff, cos_upd });
+    try std.testing.expect(cos_upd > 0.90);
 }

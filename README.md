@@ -2,44 +2,48 @@
 
 [![CI](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml/badge.svg)](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml)
 
-**Pure-Zig production pretraining harness for [`quaternion-householder-network`](https://github.com/arailiousss/quaternion-householder-network).**  
-Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core duplication, and a hard **`<= 3,500` Zig LoC** complexity ceiling (currently **`2,402 / 3,500` LoC**, reserving headroom for Stage 2 Blackwell `MXFP8` / low-precision training backends).
+**Pure-Zig production continual pretraining & Blackwell `MXFP8` training harness for [`quaternion-householder-network`](https://github.com/arailiousss/quaternion-householder-network).**  
+Imports canonical lossless `qhn` (`v0.1.0`) directly via `build.zig.zon` with zero Python, zero core edits, and a hard **`<= 3,500` Zig LoC** complexity ceiling (currently **`3,477 / 3,500` LoC**).
 
 ---
 
 ## Capabilities
 
+- **Blackwell Native `MXFP8` Training Backend (`--precision mxfp8`, `sm_120a` / `sm_100a`):**
+  - Combines `cuBLASLt` `VEC32_UE8M0` linear projections (`W_in`, `W_out`, `E`) with coalesced `32x32` shared-memory transpose quantization (`quant_mxfp8_bf16`, `23` regs, `0` spills) and `MXFP8` `Z_1D` RTRL (`rtrl_q1d_fused_update_mxfp8`, `135` regs, `0` spills), while reusing `qhn`'s exact `1D` Cayley, `2D` Compact WY (`BF16`), `2D` RTRL (`BF16`), and `Resolvent Muon` (`FP16` SYRK) unchanged.
+  - **Measured RTX 5090 (`T4`, `2048xL32xM256`, `516.8M` params, `B=32 C=128 K=8`, `ReleaseFast`):**
+    - Lossless `BF16`: `26.2 – 27.3 kB/s`, `9.1 GiB` `.qstate`
+    - Blackwell `MXFP8`: **`36.5 – 36.8 kB/s` (`+34.8%` steady-state speedup)**, **`6.2 GiB` `.qstate` (`-2.9 GiB` VRAM & disk)**, `0.00e0` exact `.qstate` save/resume parity.
+  - Auto-disables cleanly on pure CPU (`-Dcuda=false`) and Ampere (`-Dgpu-arch=sm_86`) builds with zero `cuBLASLt` dependency.
 - **Pure-Zig Streaming Corpus Packer (`qhn-train pack`):**
   - Natively reads **Apache Parquet** (`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`; `DATA_PAGE` v1/v2; `PLAIN`, `RLE_DICTIONARY`, `DELTA_LENGTH_BYTE_ARRAY`), **JSONL** (plain, `.gz`, `.zst`), and raw UTF-8 text — **zero Python, zero external libraries**.
-  - Writes contiguous `<prefix>.bin` (raw UTF-8 bytes) + `<prefix>.idx` (`"QHNIDX01"` + `(n_docs + 1) * u64` little-endian offsets) with UTF-8 validation, minimum-length filtering, exact Wyhash deduplication, and `--max-bytes` budget capping.
+  - Writes contiguous `<prefix>.bin` + `<prefix>.idx` (`"QHNIDX01"` + `(n_docs + 1) * u64` little-endian offsets) with UTF-8 validation, minimum-length filtering, exact Wyhash deduplication, and `--max-bytes` capping.
 - **Multi-Domain Positional Blender (`src/corpus.zig`):**
-  - Streams `10 GB`–`100+ GB` corpora via positional `pread` (`< 4 MB` RAM footprint) with weighted domain mixtures (`--data web:0.45:data/web.bin,code:0.25:data/code.bin,math:0.20:data/math.bin,long:0.10:data/long.bin`).
-  - Supports exact document-boundary lane resets (`mod.resetLane`, default) or continuous `--pack-docs` packing.
+  - Streams `10 GB`–`100+ GB` corpora via positional `pread` (`< 4 MB` RAM) with weighted domain mixtures and exact document-boundary lane resets (`mod.resetLane`) or continuous `--pack-docs` packing.
 - **Bit-Exact Continual Checkpointing (`src/state.zig`):**
-  - Crash-safe atomic `.safetensors` weights + `.qstate` binary sidecar (`"QHNST001"`) capturing live `1D`/`2D` recurrent state `H_t`, exact `Z_1D`/`Z_2D` RTRL Jacobian traces, full `Resolvent Muon` optimizer moments (`m`, `r`, `c`, `inv_mean_c`, `vb`, `scale_norm`), `opt_step`, `total_bytes`, RNG state, and per-lane `(domain, doc, offset)` cursors.
-  - Streams GPU ↔ disk in `16 MB` chunks (bounded host RAM even at `T4` scale), supports `--keep-last N` rotation, and handles `SIGINT`/`SIGTERM` by atomically flushing `latest.safetensors` + `latest.qstate` before exit.
+  - Crash-safe atomic `.safetensors` weights + `.qstate` binary sidecar (`"QHNST001"`) capturing live `1D`/`2D` `H_t`, `Z_1D`/`Z_2D` (`BF16` or `MXFP8` `E4M3+UE8M0`), full `Resolvent Muon` moments (`m`, `r`, `c`, `inv_mean_c`, `vb`, `scale_norm`), `opt_step`, `total_bytes`, RNG state, and per-lane cursors.
+  - Streams GPU ↔ disk in `16 MB` chunks, supports `--keep-last N` rotation, and handles `SIGINT`/`SIGTERM` with atomic final flush.
 - **Multi-Domain Validation, `4:1` Dyadic Expansion & Model Merging (`src/eval.zig`, `src/loop.zig`):**
-  - Zero-contamination `--val-every` across multiple held-out domains with automatic `best.safetensors` tracking and `metrics.jsonl` telemetry.
-  - Built-in `expand` (`4:1` block-diagonal `T_k -> T_{k+1}`) and `merge` (weighted linear soup or `SLERP`).
+  - Zero-contamination `--val-every` with automatic `best.safetensors` tracking, `metrics.jsonl`, `4:1` `expand`, and linear/`SLERP` `merge`.
 
 ---
 
 ## Quick Start
 
 ```bash
-# Build (auto-detects local CUDA/ptxas/libcublas; use -Dcuda=false for pure zero-libc CPU)
+# Build (auto-enables Blackwell MXFP8 on sm_120a/sm_100a; use -Dgpu-arch=sm_86 or -Dcuda=false otherwise)
 zig build -Doptimize=ReleaseFast
 zig build test
 
 # 1. Pack Parquet / JSONL(.zst/.gz) shards into bin+idx (e.g. capped at 10 GiB)
 ./zig-out/bin/qhn-train pack data/web part_000000.parquet part_000001.parquet --column text --max-bytes 10G
 
-# 2. Continual multi-domain pretraining with periodic validation & atomic resume
-./zig-out/bin/qhn-train train t1_init.safetensors \
+# 2. Continual multi-domain pretraining (add --precision mxfp8 for Blackwell T4 acceleration)
+./zig-out/bin/qhn-train train t4_init.safetensors \
   --data web:0.45:data/web.bin,code:0.25:data/code.bin,math:0.20:data/math.bin,long:0.10:data/long.bin \
   --val web:data/val_web.bin,code:data/val_code.bin,math:data/val_math.bin \
-  --out-dir runs/t1_spine --batch 32 --tile 128 --accum 1 \
-  --save-every 1000 --val-every 500 --keep-last 3 --resume
+  --out-dir runs/t4_mxfp8 --batch 32 --tile 128 --accum 8 --precision mxfp8 \
+  --save-every 500 --val-every 250 --keep-last 3 --resume
 
 # 3. 4:1 dyadic expansion (T_k -> T_{k+1}) & checkpoint merging
 ./zig-out/bin/qhn-train expand lo_a.safetensors lo_b.safetensors hi_a.safetensors hi_b.safetensors t2_init.safetensors
@@ -48,14 +52,16 @@ zig build test
 
 ---
 
-## Architecture & LoC Budget (`<= 3,500` LoC)
+## Architecture & LoC Budget (`3,477 / 3,500` LoC)
 
 | File | Responsibility |
 |---|---|
-| `build.zig` / `build.zig.zon` | Imports pinned `qhn` (`v0.1.0`), forwards CUDA / `gpu-arch` options |
+| `build.zig` / `build.zig.zon` | Imports pinned `qhn` (`v0.1.0`), auto-enables `mxfp8.cubin` + `cuBLASLt` on Blackwell |
+| `src/mxfp8_kernels.zig` | Pure-Zig `sm_120a` PTX kernels: `quant_mxfp8_bf16` & `rtrl_q1d_fused_update_mxfp8` (`0` spills) |
+| `src/mxfp8.zig` | `cuBLASLt VEC32_UE8M0` linear GEMM + `MXFP8 Z_1D` RTRL + CUDA-graph `stepBatchTiles` |
 | `src/pack.zig` | Pure-Zig Parquet (`UNCOMPRESSED`/`SNAPPY`/`GZIP`/`ZSTD`) & JSONL/text → `bin+idx` packer |
 | `src/corpus.zig` | Multi-domain weighted positional `bin+idx` streamer + deterministic lane cursors |
-| `src/state.zig` | Atomic `.safetensors` + chunked `.qstate` continual state save/load + rotation ring |
+| `src/state.zig` | Atomic `.safetensors` + chunked `.qstate` (`BF16`/`MXFP8`) continual state + rotation ring |
 | `src/eval.zig` | Multi-domain CPU/GPU validation + linear & `SLERP` checkpoint merging |
 | `src/loop.zig` | Continual training loop, `SIGINT`/`SIGTERM` atomic flush, `metrics.jsonl` |
 | `src/main.zig` / `src/root.zig` | CLI (`pack`, `train`, `eval`, `expand`, `merge`, `info`) + unit & GPU resume parity tests |

@@ -22,3 +22,8 @@ jobs:
 
       - name: Pure CPU build & unit tests (zero libc)
         run: zig build -Dcuda=false && zig build test -Dcuda=false --summary all
+
+      - name: Emit Blackwell MXFP8 nvptx64-cuda PTX (sm_120a)
+        run: |
+          zig build-obj -target nvptx64-cuda -mcpu sm_120a -O ReleaseFast -fno-emit-bin -femit-asm=mxfp8_sm120a.ptx src/mxfp8_kernels.zig
+          rm -f mxfp8_sm120a.ptx

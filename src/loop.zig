@@ -13,6 +13,9 @@ const qhn = @import("qhn");
 const corpus = @import("corpus.zig");
 const state = @import("state.zig");
 const eval = @import("eval.zig");
+const mxfp8 = @import("mxfp8.zig");
+
+pub const Precision = enum { bf16, mxfp8 };
 
 var stop_requested = std.atomic.Value(bool).init(false);
 
@@ -53,6 +56,7 @@ pub const TrainConfig = struct {
     reset_on_doc: bool = true,
     resume_latest: bool = false,
     fresh_state: bool = false,
+    precision: Precision = .bf16,
 };
 
 fn appendMetricsLine(io: std.Io, path: []const u8, line: []const u8) void {
@@ -102,17 +106,32 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     var blender = try corpus.CorpusBlender.init(gpa, io, data_specs, cfg.B, cfg.seed, KC, cfg.reset_on_doc);
     defer blender.deinit();
 
+    if (cfg.precision == .mxfp8 and !mxfp8.enabled) {
+        std.debug.print("qhn-train --precision mxfp8 requires a Blackwell build (-Dgpu-arch=sm_120a or sm_100a with libcublasLt).\n", .{});
+        return error.Mxfp8NotEnabled;
+    }
+    const use_mxfp8 = (cfg.precision == .mxfp8);
+
     const tile_T: usize = @as(usize, cfg.B) * @as(usize, cfg.C);
     const T: usize = tile_T * @as(usize, cfg.K);
     const extra_perm: usize = if (KC > 4096) (T - @as(usize, cfg.B) * 4096) * 12 else 0;
+    const perm_base = if (use_mxfp8) mxfp8.estimatePermBytesMxfp8(m.lay, cfg.B, 4) else qhn.gpu.estimatePermBytes(m.lay, cfg.B, 4);
     var eng = qhn.gpu.GpuEngine.init(
-        qhn.gpu.estimatePermBytes(m.lay, cfg.B, 4) + extra_perm,
+        perm_base + extra_perm,
         qhn.gpu.estimateWorkBytes(m.lay, cfg.B, cfg.C, true),
     );
     defer eng.deinit();
 
     var mod = qhn.gpu.GpuModel.initFromCpu(&eng, &m);
-    mod.enableRtrl(&eng, cfg.B);
+    var mx_opt: ?mxfp8.Mxfp8Runner = null;
+    defer if (comptime mxfp8.enabled) {
+        if (mx_opt) |*r| r.deinit();
+    };
+    if (use_mxfp8) {
+        if (comptime mxfp8.enabled) mx_opt = mxfp8.Mxfp8Runner.init(&eng, m.lay, cfg.B, cfg.C);
+    } else {
+        mod.enableRtrl(&eng, cfg.B);
+    }
     _ = eng.pinPersistentInL2();
 
     var opt = try qhn.optim.MuonOptimizer.init(gpa, &eng, m.lay, T);
@@ -121,9 +140,10 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     const d_bst = mod.allocBatchState(&eng, cfg.B);
     var total_bytes: u64 = 0;
     var best_val_bpb: f64 = 1.0e9;
+    const mx_ptr: ?*mxfp8.Mxfp8Runner = if (mx_opt != null) &mx_opt.? else null;
 
     if (!cfg.fresh_state and fileExists(io, load_qs)) {
-        const meta = try state.loadContinualState(gpa, io, load_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender);
+        const meta = try state.loadContinualState(gpa, io, load_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender);
         total_bytes = meta.total_bytes;
         best_val_bpb = meta.best_val_bpb;
         if (meta.restored) {
@@ -153,8 +173,8 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     var bytes_since_log: u64 = 0;
     var steps_done: u64 = 0;
 
-    std.debug.print("[qhn-train] start {s} ({d}xL{d}xM{d}, {d} params) | B={d} C={d} K={d} | lr={e:.2} wd={d:.3} | domains={d} | out={s}\n", .{
-        load_path, m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, blender.domains.len, cfg.out_dir,
+    std.debug.print("[qhn-train] start {s} ({d}xL{d}xM{d}, {d} params, {s}) | B={d} C={d} K={d} | lr={e:.2} wd={d:.3} | domains={d} | out={s}\n", .{
+        load_path, m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, @tagName(cfg.precision), cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, blender.domains.len, cfg.out_dir,
     });
 
     while (true) {
@@ -167,7 +187,13 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
 
         const step_bytes = try blender.fillStepTiles(cfg.B, cfg.C, cfg.K, seq, tgt, resets);
         for (resets, 0..) |do_rst, bi| {
-            if (do_rst) mod.resetLane(&eng, d_bst, cfg.B, @intCast(bi));
+            if (do_rst) {
+                if (use_mxfp8) {
+                    if (comptime mxfp8.enabled) mx_opt.?.resetLane(&eng, &mod, d_bst, cfg.B, @intCast(bi));
+                } else {
+                    mod.resetLane(&eng, d_bst, cfg.B, @intCast(bi));
+                }
+            }
         }
 
         steps_done += 1;
@@ -179,7 +205,10 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
         const want_val = (val_specs != null) and ((cfg.val_every > 0 and steps_done % cfg.val_every == 0) or is_last);
         const want_save = (cfg.save_every > 0 and steps_done % cfg.save_every == 0);
 
-        const tel = opt.stepBatchTiles(&eng, &mod, seq, tgt, d_bst, cfg.B, cfg.C, cfg.K, mcfg, want_log);
+        const tel = if (use_mxfp8) blk: {
+            if (comptime mxfp8.enabled) break :blk mx_opt.?.stepBatchTiles(&eng, &mod, &opt, seq, tgt, d_bst, cfg.B, cfg.C, cfg.K, mcfg, want_log);
+            unreachable;
+        } else opt.stepBatchTiles(&eng, &mod, seq, tgt, d_bst, cfg.B, cfg.C, cfg.K, mcfg, want_log);
 
         if (want_log) {
             const now = std.Io.Clock.awake.now(io).nanoseconds;
@@ -226,9 +255,9 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
             const step_qs = try std.fmt.allocPrint(gpa, "{s}/step_{d:0>8}.qstate", .{ cfg.out_dir, mod.opt_step });
             defer gpa.free(step_qs);
             try state.atomicSaveWeights(gpa, io, step_ckpt, m.lay, mod.opt_step, m.W);
-            try state.saveContinualState(gpa, io, step_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+            try state.saveContinualState(gpa, io, step_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
             try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
-            try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+            try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
             try ring.recordAndPrune(io, step_ckpt);
             std.debug.print("[save] -> {s} (+ .qstate)\n", .{step_ckpt});
         }
@@ -238,6 +267,6 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     eng.sync();
     mod.downloadWeights(&eng, m.W);
     try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
-    try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+    try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
     std.debug.print("[qhn-train] saved final -> {s} (opt_step={d}, total_bytes={d})\n", .{ latest_ckpt, mod.opt_step, total_bytes });
 }

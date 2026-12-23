@@ -7,6 +7,7 @@
 const std = @import("std");
 const qhn = @import("qhn");
 const corpus = @import("corpus.zig");
+const mxfp8 = @import("mxfp8.zig");
 
 pub const QSTATE_MAGIC: [8]u8 = "QHNST001".*;
 pub const QSTATE_VERSION: u32 = 1;
@@ -107,6 +108,7 @@ pub fn saveContinualState(
     eng: *const qhn.gpu.GpuEngine,
     mod: *const qhn.gpu.GpuModel,
     opt: *const qhn.optim.MuonOptimizer,
+    mx: ?*const mxfp8.Mxfp8Runner,
     d_batch_state: qhn.cuda.CUdeviceptr,
     B: u32,
     blender: *const corpus.CorpusBlender,
@@ -125,13 +127,14 @@ pub fn saveContinualState(
     }
 
     const lay = mod.lay;
+    const rtrl_mode: u32 = if (mxfp8.enabled and mx != null) 2 else if (mod.use_rtrl) 1 else 0;
     const hdr = QStateHeader{
         .D = @intCast(lay.D),
         .L = @intCast(lay.L),
         .M = @intCast(lay.M),
         .B = B,
         .n_lanes = @intCast(blender.lanes.len),
-        .has_rtrl = if (mod.use_rtrl) 1 else 0,
+        .has_rtrl = rtrl_mode,
         .has_muon = 1,
         .opt_step = mod.opt_step,
         .total_bytes = total_bytes,
@@ -146,7 +149,14 @@ pub fn saveContinualState(
 
     const b_u: usize = B;
     try dumpDevRegion(io, file, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
-    if (mod.use_rtrl) {
+    if (rtrl_mode == 2) {
+        if (comptime mxfp8.enabled) {
+            const r = mx.?;
+            try dumpDevRegion(io, file, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
+            try dumpDevRegion(io, file, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
+            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16), stage);
+        }
+    } else if (rtrl_mode == 1) {
         const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
         const z2_bytes = lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16);
         try dumpDevRegion(io, file, eng, mod.d_rtrl_z1d, z1_bytes, stage);
@@ -176,6 +186,7 @@ pub fn loadContinualState(
     eng: *const qhn.gpu.GpuEngine,
     mod: *qhn.gpu.GpuModel,
     opt: *qhn.optim.MuonOptimizer,
+    mx: ?*mxfp8.Mxfp8Runner,
     d_batch_state: qhn.cuda.CUdeviceptr,
     B: u32,
     blender: *corpus.CorpusBlender,
@@ -192,9 +203,10 @@ pub fn loadContinualState(
     if (!std.mem.eql(u8, &hdr.magic, &QSTATE_MAGIC) or hdr.version != QSTATE_VERSION) return error.InvalidQState;
 
     const lay = mod.lay;
-    if (hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.B != B or hdr.n_lanes != blender.lanes.len) {
-        std.debug.print("[qhn-train] qstate shape/batch mismatch (saved {d}xL{d}xM{d} B={d}, active {d}xL{d}xM{d} B={d}); starting fresh H_t/Z/Muon\n", .{
-            hdr.D, hdr.L, hdr.M, hdr.B, lay.D, lay.L, lay.M, B,
+    const expect_rtrl: u32 = if (mxfp8.enabled and mx != null) 2 else if (mod.use_rtrl) 1 else 0;
+    if (hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.B != B or hdr.n_lanes != blender.lanes.len or hdr.has_rtrl != expect_rtrl) {
+        std.debug.print("[qhn-train] qstate shape/precision mismatch (saved {d}xL{d}xM{d} B={d} rtrl={d}, active {d}xL{d}xM{d} B={d} rtrl={d}); starting fresh H_t/Z/Muon\n", .{
+            hdr.D, hdr.L, hdr.M, hdr.B, hdr.has_rtrl, lay.D, lay.L, lay.M, B, expect_rtrl,
         });
         return .{ .restored = false, .total_bytes = hdr.total_bytes, .best_val_bpb = hdr.best_val_bpb };
     }
@@ -210,7 +222,14 @@ pub fn loadContinualState(
 
     const b_u: usize = B;
     try loadDevRegion(io, file, &off, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
-    if (hdr.has_rtrl != 0 and mod.use_rtrl) {
+    if (expect_rtrl == 2) {
+        if (comptime mxfp8.enabled) {
+            const r = mx.?;
+            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
+            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
+            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16), stage);
+        }
+    } else if (expect_rtrl == 1) {
         const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
         const z2_bytes = lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16);
         try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z1d, z1_bytes, stage);
