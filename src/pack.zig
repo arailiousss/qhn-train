@@ -284,52 +284,48 @@ const PageHeader = struct {
 fn parsePageHeader(r: *CompactReader) !PageHeader {
     var ph = PageHeader{};
     var lid: i16 = 0;
-    while (try r.readFieldHeader(&lid)) |fh| {
-        switch (fh.id) {
-            1 => ph.page_type = try r.readVarI32(),
-            2 => ph.uncompressed_size = @intCast(try r.readVarI32()),
-            3 => ph.compressed_size = @intCast(try r.readVarI32()),
-            5 => { // DataPageHeader (v1)
-                var sl: i16 = 0;
-                while (try r.readFieldHeader(&sl)) |sf| switch (sf.id) {
-                    1 => ph.num_values = @intCast(try r.readVarI32()),
-                    2 => ph.encoding = try r.readVarI32(),
-                    else => try r.skip(sf.kind),
-                };
-            },
-            7 => { // DictionaryPageHeader
-                var sl: i16 = 0;
-                while (try r.readFieldHeader(&sl)) |sf| switch (sf.id) {
-                    1 => ph.num_values = @intCast(try r.readVarI32()),
-                    2 => ph.encoding = try r.readVarI32(),
-                    else => try r.skip(sf.kind),
-                };
-            },
-            8 => { // DataPageHeaderV2
-                var sl: i16 = 0;
-                while (try r.readFieldHeader(&sl)) |sf| switch (sf.id) {
-                    1 => ph.num_values = @intCast(try r.readVarI32()),
-                    2 => ph.num_nulls = @intCast(try r.readVarI32()),
-                    4 => ph.encoding = try r.readVarI32(),
-                    5 => ph.def_byte_len = @intCast(try r.readVarI32()),
-                    6 => ph.rep_byte_len = @intCast(try r.readVarI32()),
-                    7 => ph.is_compressed = (sf.kind == 1),
-                    else => try r.skip(sf.kind),
-                };
-            },
-            else => try r.skip(fh.kind),
-        }
-    }
+    while (try r.readFieldHeader(&lid)) |fh| switch (fh.id) {
+        1 => ph.page_type = try r.readVarI32(),
+        2 => ph.uncompressed_size = @intCast(try r.readVarI32()),
+        3 => ph.compressed_size = @intCast(try r.readVarI32()),
+        5, 7 => { // DataPageHeader v1 or DictionaryPageHeader
+            var sl: i16 = 0;
+            while (try r.readFieldHeader(&sl)) |sf| switch (sf.id) {
+                1 => ph.num_values = @intCast(try r.readVarI32()),
+                2 => ph.encoding = try r.readVarI32(),
+                else => try r.skip(sf.kind),
+            };
+        },
+        8 => { // DataPageHeaderV2
+            var sl: i16 = 0;
+            while (try r.readFieldHeader(&sl)) |sf| switch (sf.id) {
+                1 => ph.num_values = @intCast(try r.readVarI32()),
+                2 => ph.num_nulls = @intCast(try r.readVarI32()),
+                4 => ph.encoding = try r.readVarI32(),
+                5 => ph.def_byte_len = @intCast(try r.readVarI32()),
+                6 => ph.rep_byte_len = @intCast(try r.readVarI32()),
+                7 => ph.is_compressed = (sf.kind == 1),
+                else => try r.skip(sf.kind),
+            };
+        },
+        else => try r.skip(fh.kind),
+    };
     return ph;
+}
+
+fn readBitPacked(data: []const u8, base: usize, bit_pos: usize, bw: usize, mask: u64) u64 {
+    if (bw == 0) return 0;
+    var acc: u64 = 0;
+    const bi = base + (bit_pos >> 3);
+    const av = @min(@as(usize, 8), data.len - bi);
+    for (0..av) |k| acc |= @as(u64, data[bi + k]) << @intCast(8 * k);
+    return (acc >> @intCast(bit_pos & 7)) & mask;
 }
 
 fn decodeRleBitPacked(gpa: std.mem.Allocator, data: []const u8, bit_width: u6, count: usize) ![]u32 {
     const out = try gpa.alloc(u32, count);
     errdefer gpa.free(out);
-    if (bit_width == 0) {
-        @memset(out, 0);
-        return out;
-    }
+    if (bit_width == 0) { @memset(out, 0); return out; }
     var pos: usize = 0;
     var di: usize = 0;
     const bw: usize = bit_width;
@@ -345,32 +341,22 @@ fn decodeRleBitPacked(gpa: std.mem.Allocator, data: []const u8, bit_width: u6, c
             sh += 7;
         }
         if ((hdr & 1) == 0) {
-            const run_len: usize = @intCast(hdr >> 1);
             const nbytes = (bw + 7) / 8;
             if (pos + nbytes > data.len) return error.InvalidParquetRle;
             var val: u32 = 0;
             for (0..nbytes) |k| val |= @as(u32, data[pos + k]) << @intCast(8 * k);
             pos += nbytes;
-            const take = @min(run_len, count - di);
+            const take = @min(@as(usize, @intCast(hdr >> 1)), count - di);
             @memset(out[di..][0..take], val);
             di += take;
         } else {
             const n_groups: usize = @intCast(hdr >> 1);
-            const n_vals = n_groups * 8;
             const nbytes = n_groups * bw;
             if (pos + nbytes > data.len) return error.InvalidParquetRle;
-            var bit_pos: usize = 0;
-            for (0..n_vals) |_| {
-                var acc: u64 = 0;
-                const byte_i = pos + (bit_pos >> 3);
-                const avail = @min(@as(usize, 8), data.len - byte_i);
-                for (0..avail) |k| acc |= @as(u64, data[byte_i + k]) << @intCast(8 * k);
-                const v: u32 = @intCast((acc >> @intCast(bit_pos & 7)) & mask);
-                bit_pos += bw;
-                if (di < count) {
-                    out[di] = v;
-                    di += 1;
-                }
+            var bp: usize = 0;
+            for (0..n_groups * 8) |_| {
+                if (di < count) { out[di] = @intCast(readBitPacked(data, pos, bp, bw, mask)); di += 1; }
+                bp += bw;
             }
             pos += nbytes;
         }
@@ -394,10 +380,8 @@ fn readDeltaByteArrays(buf: []const u8, count: usize, sw: *ShardWriter) !void {
     var r = CompactReader{ .data = buf };
     const block_size: usize = @intCast(try r.readVarU64());
     const n_mini: usize = @intCast(try r.readVarU64());
-    const total_vals: usize = @intCast(try r.readVarU64());
+    const n_use = @min(count, @as(usize, @intCast(try r.readVarU64())));
     const first_val: i64 = try r.readVarI64();
-    const n_use = @min(count, total_vals);
-
     const lens = try sw.gpa.alloc(usize, n_use);
     defer sw.gpa.free(lens);
     if (n_use > 0) lens[0] = @intCast(first_val);
@@ -417,14 +401,7 @@ fn readDeltaByteArrays(buf: []const u8, count: usize, sw: *ShardWriter) !void {
             var bp: usize = 0;
             for (0..per_mini) |_| {
                 if (vi < n_use) {
-                    var acc: u64 = 0;
-                    if (bw > 0) {
-                        const bi = r.pos + (bp >> 3);
-                        const av = @min(@as(usize, 8), buf.len - bi);
-                        for (0..av) |k| acc |= @as(u64, buf[bi + k]) << @intCast(8 * k);
-                        acc = (acc >> @intCast(bp & 7)) & mask;
-                    }
-                    cur += min_delta + @as(i64, @intCast(acc));
+                    cur += min_delta + @as(i64, @intCast(readBitPacked(buf, r.pos, bp, bw, mask)));
                     lens[vi] = @intCast(cur);
                     vi += 1;
                 }
@@ -464,66 +441,58 @@ pub fn packParquet(sw: *ShardWriter, path: []const u8) !void {
     defer chunks.deinit(sw.gpa);
 
     var lid: i16 = 0;
-    while (try fr.readFieldHeader(&lid)) |fh| {
-        switch (fh.id) {
-            2 => { // schema
-                const lh = try fr.readListHeader();
-                for (0..lh.len) |_| {
-                    var sl: i16 = 0;
-                    var name: []const u8 = "";
-                    var rep: i32 = 1;
-                    while (try fr.readFieldHeader(&sl)) |sf| switch (sf.id) {
-                        3 => rep = try fr.readVarI32(),
-                        4 => name = try fr.readBinary(),
-                        else => try fr.skip(sf.kind),
-                    };
-                    if (std.mem.eql(u8, name, sw.opts.column)) {
-                        max_def_level = if (rep == 0) 0 else 1;
+    while (try fr.readFieldHeader(&lid)) |fh| switch (fh.id) {
+        2 => {
+            const lh = try fr.readListHeader();
+            for (0..lh.len) |_| {
+                var sl: i16 = 0;
+                var name: []const u8 = "";
+                var rep: i32 = 1;
+                while (try fr.readFieldHeader(&sl)) |sf| switch (sf.id) {
+                    3 => rep = try fr.readVarI32(),
+                    4 => name = try fr.readBinary(),
+                    else => try fr.skip(sf.kind),
+                };
+                if (std.mem.eql(u8, name, sw.opts.column)) max_def_level = if (rep == 0) 0 else 1;
+            }
+        },
+        4 => {
+            const rgl = try fr.readListHeader();
+            for (0..rgl.len) |_| {
+                var rglid: i16 = 0;
+                while (try fr.readFieldHeader(&rglid)) |rgf| {
+                    if (rgf.id != 1) { try fr.skip(rgf.kind); continue; }
+                    const cl = try fr.readListHeader();
+                    for (0..cl.len) |_| {
+                        var clid: i16 = 0;
+                        while (try fr.readFieldHeader(&clid)) |cf| {
+                            if (cf.id != 3) { try fr.skip(cf.kind); continue; }
+                            var cm = ColChunkMeta{};
+                            var mlid: i16 = 0;
+                            while (try fr.readFieldHeader(&mlid)) |mf| switch (mf.id) {
+                                1 => cm.phys_type = try fr.readVarI32(),
+                                3 => {
+                                    const pl = try fr.readListHeader();
+                                    for (0..pl.len) |pi| {
+                                        const seg = try fr.readBinary();
+                                        if (pi == pl.len - 1 and std.mem.eql(u8, seg, sw.opts.column)) cm.matches_col = true;
+                                    }
+                                },
+                                4 => cm.codec = try fr.readVarI32(),
+                                5 => cm.num_values = try fr.readVarI64(),
+                                7 => cm.total_compressed_size = try fr.readVarI64(),
+                                9 => cm.data_page_offset = try fr.readVarI64(),
+                                11 => cm.dict_page_offset = try fr.readVarI64(),
+                                else => try fr.skip(mf.kind),
+                            };
+                            if (cm.matches_col) try chunks.append(sw.gpa, cm);
+                        }
                     }
                 }
-            },
-            4 => { // row_groups
-                const rgl = try fr.readListHeader();
-                for (0..rgl.len) |_| {
-                    var rglid: i16 = 0;
-                    while (try fr.readFieldHeader(&rglid)) |rgf| {
-                        if (rgf.id == 1) {
-                            const cl = try fr.readListHeader();
-                            for (0..cl.len) |_| {
-                                var clid: i16 = 0;
-                                while (try fr.readFieldHeader(&clid)) |cf| {
-                                    if (cf.id == 3) {
-                                        var cm = ColChunkMeta{};
-                                        var mlid: i16 = 0;
-                                        while (try fr.readFieldHeader(&mlid)) |mf| switch (mf.id) {
-                                            1 => cm.phys_type = try fr.readVarI32(),
-                                            3 => {
-                                                const pl = try fr.readListHeader();
-                                                for (0..pl.len) |pi| {
-                                                    const seg = try fr.readBinary();
-                                                    if (pi == pl.len - 1 and std.mem.eql(u8, seg, sw.opts.column)) {
-                                                        cm.matches_col = true;
-                                                    }
-                                                }
-                                            },
-                                            4 => cm.codec = try fr.readVarI32(),
-                                            5 => cm.num_values = try fr.readVarI64(),
-                                            7 => cm.total_compressed_size = try fr.readVarI64(),
-                                            9 => cm.data_page_offset = try fr.readVarI64(),
-                                            11 => cm.dict_page_offset = try fr.readVarI64(),
-                                            else => try fr.skip(mf.kind),
-                                        };
-                                        if (cm.matches_col) try chunks.append(sw.gpa, cm);
-                                    } else try fr.skip(cf.kind);
-                                }
-                            }
-                        } else try fr.skip(rgf.kind);
-                    }
-                }
-            },
-            else => try fr.skip(fh.kind),
-        }
-    }
+            }
+        },
+        else => try fr.skip(fh.kind),
+    };
     if (chunks.items.len == 0) return error.ColumnNotFound;
 
     for (chunks.items) |cm| {
@@ -562,7 +531,7 @@ pub fn packParquet(sw: *ShardWriter, path: []const u8) !void {
                 defer if (val_owned) |vo| sw.gpa.free(vo);
                 var val_slice: []const u8 = undefined;
 
-                if (ph.page_type == 0) { // DATA_PAGE v1
+                if (ph.page_type == 0) {
                     val_owned = try decompressCodec(sw.gpa, cm.codec, page_bytes, ph.uncompressed_size);
                     var vp: usize = 0;
                     if (max_def_level > 0) {
@@ -573,49 +542,46 @@ pub fn packParquet(sw: *ShardWriter, path: []const u8) !void {
                         const defs = try decodeRleBitPacked(sw.gpa, val_owned.?[vp..][0..dlen], 1, ph.num_values);
                         defer sw.gpa.free(defs);
                         n_present = 0;
-                        for (defs) |dv| if (dv == max_def_level) {
-                            n_present += 1;
-                        };
+                        for (defs) |dv| if (dv == max_def_level) { n_present += 1; };
                         vp += dlen;
                     }
                     val_slice = val_owned.?[vp..];
-                } else { // DATA_PAGE_V2
+                } else {
                     n_present = ph.num_values - ph.num_nulls;
                     const hdr_skip = ph.rep_byte_len + ph.def_byte_len;
                     if (hdr_skip > page_bytes.len) return error.InvalidParquetPage;
                     const payload = page_bytes[hdr_skip..];
-                    if (ph.is_compressed and cm.codec != 0) {
+                    val_slice = if (ph.is_compressed and cm.codec != 0) blk: {
                         val_owned = try decompressCodec(sw.gpa, cm.codec, payload, ph.uncompressed_size -| hdr_skip);
-                        val_slice = val_owned.?;
-                    } else {
-                        val_slice = payload;
-                    }
+                        break :blk val_owned.?;
+                    } else payload;
                 }
 
-                if (ph.encoding == 0) { // PLAIN
-                    var vp: usize = 0;
-                    for (0..n_present) |_| {
-                        if (vp + 4 > val_slice.len) return error.InvalidParquetPage;
-                        const slen = std.mem.readInt(u32, val_slice[vp..][0..4], .little);
-                        vp += 4;
-                        if (vp + slen > val_slice.len) return error.InvalidParquetPage;
-                        try sw.pushDoc(val_slice[vp..][0..slen]);
-                        if (sw.reached_limit) break;
-                        vp += slen;
-                    }
-                } else if (ph.encoding == 2 or ph.encoding == 8) { // PLAIN_DICTIONARY / RLE_DICTIONARY
-                    if (val_slice.len == 0) continue;
-                    const bw: u6 = @intCast(val_slice[0]);
-                    const idxs = try decodeRleBitPacked(sw.gpa, val_slice[1..], bw, n_present);
-                    defer sw.gpa.free(idxs);
-                    for (idxs) |di| {
-                        if (di >= dict_vals.items.len) return error.InvalidParquetPage;
-                        try sw.pushDoc(dict_vals.items[di]);
-                        if (sw.reached_limit) break;
-                    }
-                } else if (ph.encoding == 6) { // DELTA_LENGTH_BYTE_ARRAY
-                    try readDeltaByteArrays(val_slice, n_present, sw);
-                } else return error.UnsupportedParquetEncoding;
+                switch (ph.encoding) {
+                    0 => {
+                        var vp: usize = 0;
+                        for (0..n_present) |_| {
+                            if (vp + 4 > val_slice.len) return error.InvalidParquetPage;
+                            const slen = std.mem.readInt(u32, val_slice[vp..][0..4], .little);
+                            vp += 4;
+                            if (vp + slen > val_slice.len) return error.InvalidParquetPage;
+                            try sw.pushDoc(val_slice[vp..][0..slen]);
+                            if (sw.reached_limit) break;
+                            vp += slen;
+                        }
+                    },
+                    2, 8 => if (val_slice.len > 0) {
+                        const idxs = try decodeRleBitPacked(sw.gpa, val_slice[1..], @intCast(val_slice[0]), n_present);
+                        defer sw.gpa.free(idxs);
+                        for (idxs) |di| {
+                            if (di >= dict_vals.items.len) return error.InvalidParquetPage;
+                            try sw.pushDoc(dict_vals.items[di]);
+                            if (sw.reached_limit) break;
+                        }
+                    },
+                    6 => try readDeltaByteArrays(val_slice, n_present, sw),
+                    else => return error.UnsupportedParquetEncoding,
+                }
             }
         }
     }

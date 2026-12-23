@@ -23,6 +23,13 @@ inline fn stSharedU16(a: u32, v: u16) void { asm volatile ("st.shared.u16 [%[a]]
 inline fn stSharedU8(a: u32, val: u8) void { const v: u16 = val; asm volatile ("st.shared.u8 [%[a]], %[v];" :: [a] "r" (a), [v] "h" (v)); }
 inline fn ldSharedU8(a: u32) u8 { var v: u16 = undefined; asm volatile ("ld.shared.u8 %[r], [%[a]];" : [r] "=h" (v) : [a] "r" (a)); return @truncate(v); }
 inline fn redAddGlobalF32(a: u64, v: f32) void { asm volatile ("red.relaxed.gpu.global.add.f32 [%[a]], %[v];" :: [a] "l" (a), [v] "f" (v)); }
+inline fn stGlobalU32(a: u64, v: u32) void { asm volatile ("st.global.u32 [%[a]], %[v];" :: [a] "l" (a), [v] "r" (v)); }
+inline fn ldGlobalV2U32(a: u64) [2]u32 {
+    var r0: u32 = undefined;
+    var r1: u32 = undefined;
+    asm volatile ("ld.global.v2.u32 {%[r0], %[r1]}, [%[a]];" : [r0] "=r" (r0), [r1] "=r" (r1) : [a] "l" (a));
+    return .{ r0, r1 };
+}
 inline fn stGlobalV4U32(a: u64, v: [4]u32) void { asm volatile ("st.global.v4.u32 [%[a]], {%[v0], %[v1], %[v2], %[v3]};" :: [a] "l" (a), [v0] "r" (v[0]), [v1] "r" (v[1]), [v2] "r" (v[2]), [v3] "r" (v[3])); }
 inline fn cpAsync16(d: u32, s: u64, sz: u32) void { asm volatile ("cp.async.cg.shared.global [%[d]], [%[s]], 16, %[sz];" :: [d] "r" (d), [s] "l" (s), [sz] "r" (sz)); }
 inline fn cpAsyncCommit() void { asm volatile ("cp.async.commit_group;"); }
@@ -30,17 +37,18 @@ inline fn cpAsyncWait(comptime n: comptime_int) void { asm volatile (switch (n) 
 inline fn packE4m3x2(lo: f32, hi: f32) u16 { return asm ("cvt.rn.satfinite.e4m3x2.f32 %[r], %[hi], %[lo];" : [r] "=h" (-> u16) : [hi] "f" (hi), [lo] "f" (lo)); }
 inline fn unpackE4m3x2(v: u16) [2]f32 { return unpackF16x2(asm ("cvt.rn.f16x2.e4m3x2 %[r], %[x];" : [r] "=r" (-> u32) : [x] "h" (v))); }
 inline fn cvtUe8m0Rp(x: f32) u8 { return @truncate(asm ("cvt.rp.satfinite.ue8m0x2.f32 %[r], 0f00000000, %[x];" : [r] "=h" (-> u16) : [x] "f" (x))); }
-inline fn cvtE4m3Byte(x: f32) u8 { return @truncate(asm ("cvt.rn.satfinite.e4m3x2.f32 %[r], 0f00000000, %[x];" : [r] "=h" (-> u16) : [x] "f" (x))); }
 inline fn ue8m0ToF32(e: u8) f32 { return if (e == 0) 0.0 else @bitCast(@as(u32, e) << 23); }
 inline fn ue8m0ToInvF32(e: u8) f32 { return if (e == 0) 0.0 else if (e >= 254) @bitCast(@as(u32, 0x00400000)) else @bitCast((254 - @as(u32, e)) << 23); }
+inline fn unpackBf16x2(v: u32) [2]f32 { return .{ @bitCast(v << 16), @bitCast(v & 0xffff0000) }; }
+inline fn packE4m3x4(v0: f32, v1: f32, v2: f32, v3: f32) u32 { return @as(u32, packE4m3x2(v0, v1)) | (@as(u32, packE4m3x2(v2, v3)) << 16); }
+inline fn grp8MaxF32(val: f32) f32 {
+    var v = @max(val, shflXorF32(val, 4));
+    v = @max(v, shflXorF32(v, 2));
+    return @max(v, shflXorF32(v, 1));
+}
 inline fn sfSwizzleOffset(outer: u32, inner: u32, n_tiles_k: u32) usize {
     const om: usize = outer & 127;
     return (@as(usize, outer >> 7) * @as(usize, n_tiles_k) + @as(usize, inner >> 2)) * 512 + (om & 31) * 16 + (om >> 5) * 4 + @as(usize, inner & 3);
-}
-inline fn warpMaxF32(val: f32) f32 {
-    var v = val;
-    inline for ([_]u32{ 16, 8, 4, 2, 1 }) |m| v = @max(v, shflXorF32(v, m));
-    return v;
 }
 inline fn ldQuat(ptr: [*]addrspace(.global) const f32, off: usize) Quat {
     var r: f32 = undefined;
@@ -91,25 +99,36 @@ export fn quant_mxfp8_bf16(
     K_pad: u32,
 ) callconv(.nvptx_kernel) void {
     const tid = tidX();
-    const warp = tid >> 5;
-    const lane = tid & 31;
     const kb = ctaidX();
     const k_blocks = K_pad >> 5;
     if (kb >= k_blocks) return;
     const n_tiles_k = (k_blocks + 3) >> 2;
     const k_blk = kb << 5;
+    const r_loc = tid >> 3;
+    const sub = tid & 7;
+    const r_blk = ctaidY() * 32;
+    const r_out = r_blk + r_loc;
+    const dst_ptr: u64 = @intFromPtr(dst_e4m3);
+
     if (is_trans == 0) {
-        const row = ctaidY() * 8 + warp;
-        if (row >= Rows) return;
-        const k_idx = k_blk + lane;
-        const v: f32 = if (k_idx < K) bf16BitsToF32(src_bf16[@as(usize, row) * @as(usize, K) + @as(usize, k_idx)]) else 0.0;
-        const mx = warpMaxF32(@abs(v));
+        if (r_out >= Rows) return;
+        const k_idx = k_blk + sub * 4;
+        var v0: f32 = 0.0; var v1: f32 = 0.0; var v2: f32 = 0.0; var v3: f32 = 0.0;
+        if (k_idx < K) {
+            const p = ldGlobalV2U32(@intFromPtr(src_bf16) + (@as(u64, r_out) * @as(u64, K) + @as(u64, k_idx)) * 2);
+            const a = unpackBf16x2(p[0]);
+            const b = unpackBf16x2(p[1]);
+            v0 = a[0]; v1 = a[1]; v2 = b[0]; v3 = b[1];
+        }
+        const mx = grp8MaxF32(@max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3))));
         const sf: u8 = if (mx > 1.0e-30) cvtUe8m0Rp(mx * (1.0 / 448.0)) else 127;
-        dst_e4m3[@as(usize, row) * @as(usize, K_pad) + @as(usize, k_idx)] = cvtE4m3Byte(v * ue8m0ToInvF32(sf));
-        if (lane == 0) dst_sf[sfSwizzleOffset(row, kb, n_tiles_k)] = sf;
+        const inv_s = ue8m0ToInvF32(sf);
+        stGlobalU32(dst_ptr + @as(u64, r_out) * @as(u64, K_pad) + @as(u64, k_idx), packE4m3x4(v0 * inv_s, v1 * inv_s, v2 * inv_s, v3 * inv_s));
+        if (sub == 0) dst_sf[sfSwizzleOffset(r_out, kb, n_tiles_k)] = sf;
     } else {
         const sm_tr = smemPtrU32(&sm_tr_buf);
-        const r_blk = ctaidY() * 32;
+        const warp = tid >> 5;
+        const lane = tid & 31;
         const col = r_blk + lane;
         inline for (0..4) |s| {
             const k_loc = warp * 4 + @as(u32, @intCast(s));
@@ -118,16 +137,17 @@ export fn quant_mxfp8_bf16(
             stSharedU16(sm_tr + (k_loc * 33 + lane) * 2, raw);
         }
         barSync();
-        inline for (0..4) |s| {
-            const r_loc = warp * 4 + @as(u32, @intCast(s));
-            const r_out = r_blk + r_loc;
-            if (r_out < Rows) {
-                const v = bf16BitsToF32(ldSharedU16(sm_tr + (lane * 33 + r_loc) * 2));
-                const mx = warpMaxF32(@abs(v));
-                const sf: u8 = if (mx > 1.0e-30) cvtUe8m0Rp(mx * (1.0 / 448.0)) else 127;
-                dst_e4m3[@as(usize, r_out) * @as(usize, K_pad) + @as(usize, k_blk + lane)] = cvtE4m3Byte(v * ue8m0ToInvF32(sf));
-                if (lane == 0) dst_sf[sfSwizzleOffset(r_out, kb, n_tiles_k)] = sf;
-            }
+        if (r_out < Rows) {
+            const k0 = sub * 4;
+            const v0 = bf16BitsToF32(ldSharedU16(sm_tr + ((k0 + 0) * 33 + r_loc) * 2));
+            const v1 = bf16BitsToF32(ldSharedU16(sm_tr + ((k0 + 1) * 33 + r_loc) * 2));
+            const v2 = bf16BitsToF32(ldSharedU16(sm_tr + ((k0 + 2) * 33 + r_loc) * 2));
+            const v3 = bf16BitsToF32(ldSharedU16(sm_tr + ((k0 + 3) * 33 + r_loc) * 2));
+            const mx = grp8MaxF32(@max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3))));
+            const sf: u8 = if (mx > 1.0e-30) cvtUe8m0Rp(mx * (1.0 / 448.0)) else 127;
+            const inv_s = ue8m0ToInvF32(sf);
+            stGlobalU32(dst_ptr + @as(u64, r_out) * @as(u64, K_pad) + @as(u64, k_blk + k0), packE4m3x4(v0 * inv_s, v1 * inv_s, v2 * inv_s, v3 * inv_s));
+            if (sub == 0) dst_sf[sfSwizzleOffset(r_out, kb, n_tiles_k)] = sf;
         }
     }
 }
