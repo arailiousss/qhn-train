@@ -198,6 +198,12 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     std.debug.print("[qhn-train] start {s} ({d}xL{d}xM{d}, {d} params, {s}) | B={d} C={d} K={d} | lr={e:.2} wd={d:.3} | domains={d} | out={s}\n", .{
         load_path, m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, @tagName(cfg.precision), cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, blender.domains.len, cfg.out_dir,
     });
+    if (std.fmt.allocPrint(gpa, "{{\"event\":\"start\",\"D\":{d},\"L\":{d},\"M\":{d},\"params\":{d},\"precision\":\"{s}\",\"B\":{d},\"C\":{d},\"K\":{d},\"lr\":{e:.4},\"wd\":{d:.4},\"opt_step\":{d},\"bytes\":{d},\"domains\":{d}}}\n", .{
+        m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, @tagName(cfg.precision), cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, mod.opt_step, total_bytes, blender.domains.len,
+    })) |sline| {
+        defer gpa.free(sline);
+        appendMetricsLine(io, metrics_path, sline);
+    } else |_| {}
 
     const savePair = struct {
         fn go(
@@ -303,11 +309,17 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
                 std.debug.print(" [NEW BEST]", .{});
             }
             std.debug.print("\n", .{});
-            const jline = try std.fmt.allocPrint(gpa, "{{\"event\":\"val\",\"opt_step\":{d},\"bytes\":{d},\"mean_val_bpb\":{d:.6},\"best_val_bpb\":{d:.6}}}\n", .{
+            var vbuf: std.ArrayListUnmanaged(u8) = .empty;
+            defer vbuf.deinit(gpa);
+            try vbuf.print(gpa, "{{\"event\":\"val\",\"opt_step\":{d},\"bytes\":{d},\"mean_val_bpb\":{d:.6},\"best_val_bpb\":{d:.6},\"domains\":{{", .{
                 mod.opt_step, total_bytes, mean_val, best_val_bpb,
             });
-            defer gpa.free(jline);
-            appendMetricsLine(io, metrics_path, jline);
+            for (val_res.?, 0..) |vr, vi| {
+                if (vi > 0) try vbuf.append(gpa, ',');
+                try vbuf.print(gpa, "\"{s}\":{d:.6}", .{ vr.name, vr.bpb });
+            }
+            try vbuf.appendSlice(gpa, "}}\n");
+            appendMetricsLine(io, metrics_path, vbuf.items);
         }
 
         if (want_save) {
