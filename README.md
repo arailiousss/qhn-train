@@ -14,11 +14,13 @@ Imports canonical lossless `qhn` (`v0.2.0`: `32× Q-GLU`, Real `2D` Householder 
     - **Trunk Linear Projections (`W_in`, `W_out`, `W_gu`, `W_down` — 100% of trunk GEMMs):** `cuBLASLt` `VEC32_UE8M0` `E4M3 × E4M3` with vectorized `quant_mxfp8_bf16` (`19` regs, `0` spills), single-read dual-layout `quant_mxfp8_dual_bf16` (`26` regs, `0` spills), and once-per-step cached `MXFP8` weights (`W_N` + `W_T`).
     - **Persistent RTRL Traces:** `64×128`-tiled `MXFP8` `Z_1D` (`rtrl_q1d_fused_update_mxfp8`, `128` regs, `0` spills, `-1.45 GiB` VRAM & `-12.1 W` on `T1 B=16`) + `BF16` real `Z_2D` (`256 MiB`, reusing `qhn v0.2.0`'s `22.5 KiB` SRAM-fused `rtrl_q2d_chunk_fused`).
     - **`Hamilton-4` MTP Head (`E4 [1024, D]`):** lossless `BF16` (eliminates `1024`-row quant overhead and `w_e4` cache).
-    - **`Resolvent Muon`:** in-place `BF16` Nesterov matrix momentum `m` (`muon_nesterov_sq_bf16` `32` regs, `muon_norm_to_f16_bf16` `30` regs, `0` spills; `-50%` nest/norm DRAM traffic), `FP16` `PE-3+1`, and `FP32` `E`/`b_g` Factored Resolvent Adam + master `W`.
+    - **`Resolvent Muon`:** in-place `BF16` Nesterov matrix momentum `m` (`muon_nesterov_sq_bf16` `32` regs, `muon_norm_to_f16_bf16` `30` regs, `0` spills; `-50%` nest/norm DRAM traffic), locked `FP16` `PE-3+1` (Polar Express floor), and `FP32` `E`/`b_g` Factored Resolvent Adam + master `W`.
     - **Recurrent Cores:** reuses `qhn v0.2.0`'s exact `FP32`-state `1D` Cayley (`H72`), Real `2D` Compact WY (`H68`), and `0D` Q-GLU unchanged.
-  - **Measured RTX 5090 (`T1`, `2048×L32×M512`, `932.0M` params, `B=16 C=256 K=8`, `ReleaseFast`, live `nvidia-smi` power):**
-    - Lossless `BF16`: `23.1 kB/s` (`2.00 GB/day`), `27,732 MiB` VRAM, `509.9 W` (`46.4 B/J`)
-    - Blackwell `MXFP8`: **`37.3 kB/s` (`+61.5%`, `3.22 GB/day`)**, **`28,242 MiB`** VRAM, **`477.8 W`** (`-32.1 W`, **`79.9 B/J`**, **`+72.2%`** energy efficiency)
+  - **Measured RTX 5090 (`T1`, `2048×L32×M512`, `932.0M` params, `ReleaseFast`, live `nvidia-smi` power):**
+    - Lossless `BF16` (`B=16 C=256 K=8`, `32,768 B/step`): `23.1 kB/s` (`2.00 GB/day`), `27,732 MiB` VRAM, `509.9 W` (`46.4 B/J`)
+    - Blackwell `MXFP8` (`B=16 C=256 K=8`, `32,768 B/step`): `37.9 kB/s` (`+64.1%`, `3.27 GB/day`), `28,242 MiB` VRAM, `518.9 W` (`74.8 B/J`)
+    - Blackwell `MXFP8` (`B=8 C=512 K=8`, `32,768 B/step` — **recommended**): **`38.45 kB/s` (`+66.5%`, `3.32 GB/day`)**, **`27,244 MiB`** VRAM (`-998 MiB`), **`508.0 W`** (**`77.5 B/J`**, `2×` longer BPTT tile)
+    - Blackwell `MXFP8` (`B=8 C=512 K=16`, `65,536 B/step`): **`40.58 kB/s` (`+75.7%`, `3.51 GB/day`)**, **`27,290 MiB`** VRAM, `542.7 W` (`76.6 B/J`)
     - Disjoint multi-domain validation (`58.5M` `1024×L8×M256`, `1,000` steps / `8.19 MB`): **`2.2538 BPB`** (`prose=2.2239`, `code=2.2838`) vs `BF16` `2.2517 BPB` (`+0.0021` mean, `-0.0015` code) in `26.6s` vs `34.9s` (`-23.8%` wall time); `0.00e0` exact `.qstate` save/resume parity (`512×L4×M256` `4step_update_cos = 0.91329`).
   - Auto-disables cleanly on pure CPU (`-Dcuda=false`) and Ampere (`-Dgpu-arch=sm_86`) builds with zero `cuBLASLt` dependency.
 - **Pure-Zig Streaming Corpus Packer (`qhn-train pack`):**
@@ -48,7 +50,7 @@ zig build test
 ./zig-out/bin/qhn-train train t1_init.safetensors \
   --data web:0.45:data/web.bin,code:0.25:data/code.bin,math:0.20:data/math.bin,long:0.10:data/long.bin \
   --val web:data/val_web.bin,code:data/val_code.bin,math:data/val_math.bin \
-  --out-dir runs/t1_mxfp8 --batch 16 --tile 256 --accum 8 --precision mxfp8 \
+  --out-dir runs/t1_mxfp8 --batch 8 --tile 512 --accum 8 --precision mxfp8 \
   --save-every 500 --val-every 250 --keep-last 3 --resume
 
 # 3. 4:1 dyadic expansion (T_k -> T_{k+1}) & checkpoint merging
