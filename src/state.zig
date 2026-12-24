@@ -263,7 +263,7 @@ pub const RestoredMeta = struct {
     best_val_bpb: f64 = 1.0e9,
 };
 
-pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []const u8, eng: *const qhn.gpu.GpuEngine, mod: *qhn.gpu.GpuModel, opt: *qhn.optim.MuonOptimizer, mx: ?*mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, blender: *corpus.CorpusBlender) !RestoredMeta {
+pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []const u8, eng: *const qhn.gpu.GpuEngine, mod: *qhn.gpu.GpuModel, opt: *qhn.optim.MuonOptimizer, mx: ?*mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, blender: *corpus.CorpusBlender, new_corpus: bool) !RestoredMeta {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     const file = std.Io.Dir.cwd().openFile(io, qstate_path, .{}) catch return .{};
     defer file.close(io);
@@ -283,42 +283,48 @@ pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
         std.debug.print("[qhn-train] ERROR: qstate opt_step={d} != ckpt opt_step={d} (split-brain pair); pass --fresh-state to reset state\n", .{ hdr.opt_step, mod.opt_step });
         return error.QStateOptStepMismatch;
     }
-    if (hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.B != B or hdr.n_lanes != blender.lanes.len or hdr.has_rtrl != expect_rtrl) {
+    const shape_bad = hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.has_rtrl != expect_rtrl or (!new_corpus and (hdr.B != B or hdr.n_lanes != blender.lanes.len));
+    if (shape_bad) {
         std.debug.print("[qhn-train] ERROR: qstate shape/precision mismatch (saved {d}xL{d}xM{d} B={d} rtrl={d}, active {d}xL{d}xM{d} B={d} rtrl={d}); pass --fresh-state to reset H_t/Z/Muon\n", .{
             hdr.D, hdr.L, hdr.M, hdr.B, hdr.has_rtrl, lay.D, lay.L, lay.M, B, expect_rtrl,
         });
         return error.QStateMismatch;
     }
     const cur_hash = blender.fingerprint();
-    if (hdr.corpus_hash != cur_hash) {
-        std.debug.print("[qhn-train] ERROR: qstate corpus fingerprint mismatch (saved 0x{x} != active 0x{x}); check --data shard order/sizes or pass --fresh-state\n", .{ hdr.corpus_hash, cur_hash });
+    if (!new_corpus and hdr.corpus_hash != cur_hash) {
+        std.debug.print("[qhn-train] ERROR: qstate corpus fingerprint mismatch (saved 0x{x} != active 0x{x}); check --data shard order/sizes or pass --new-corpus\n", .{ hdr.corpus_hash, cur_hash });
         return error.QStateCorpusMismatch;
     }
-
-    const lane_bytes = std.mem.sliceAsBytes(blender.lanes);
-    if ((try file.readPositionalAll(io, lane_bytes, off)) != lane_bytes.len) return error.TruncatedQState;
-    off += lane_bytes.len;
-    for (blender.lanes) |lc| if (lc.domain_idx >= blender.domains.len) return error.InvalidQState;
-    blender.rng_state = hdr.rng_state;
 
     const pbuf = try PinnedBuf.alloc(gpa, STAGE_BYTES);
     defer pbuf.free(gpa);
     const stage = pbuf.slice;
 
-    const b_u: usize = B;
-    try loadDevRegion(io, file, &off, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
-    if (expect_rtrl == 3) {
-        if (comptime mxfp8.enabled) {
-            const r = mx.?;
-            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
-            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16), stage);
+    if (new_corpus) {
+        // Wave transition: preserve W + Resolvent Muon moments + total_bytes/best_val; keep fresh cursors & zeroed H_t/Z.
+        off = expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, 0);
+    } else {
+        const lane_bytes = std.mem.sliceAsBytes(blender.lanes);
+        if ((try file.readPositionalAll(io, lane_bytes, off)) != lane_bytes.len) return error.TruncatedQState;
+        off += lane_bytes.len;
+        for (blender.lanes) |lc| if (lc.domain_idx >= blender.domains.len) return error.InvalidQState;
+        blender.rng_state = hdr.rng_state;
+
+        const b_u: usize = B;
+        try loadDevRegion(io, file, &off, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
+        if (expect_rtrl == 3) {
+            if (comptime mxfp8.enabled) {
+                const r = mx.?;
+                try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
+                try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
+                try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16), stage);
+            }
+        } else if (expect_rtrl == 1) {
+            const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
+            const z2_bytes = lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16);
+            try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z1d, z1_bytes, stage);
+            try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z2d, z2_bytes, stage);
         }
-    } else if (expect_rtrl == 1) {
-        const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
-        const z2_bytes = lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16);
-        try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z1d, z1_bytes, stage);
-        try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z2d, z2_bytes, stage);
     }
     if (hdr.has_muon != 0) {
         try loadDevRegion(io, file, &off, eng, opt.d_m_f32, lay.n_total * @sizeOf(f32), stage);

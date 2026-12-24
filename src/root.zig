@@ -389,4 +389,13 @@ test "GPU crash-safe resume recovers from split-brain latest and rejects mismatc
     var max_diff: f32 = 0.0;
     for (m_ref.W, m_cr.W) |a, b| max_diff = @max(max_diff, @abs(a - b));
     try std.testing.expectEqual(@as(f32, 0.0), max_diff);
+
+    // 3. Wave transition (`--new-corpus`): swaps to `data_b` while preserving opt_step, total_bytes, and Muon moments!
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_b, .out_dir = dir_crash, .steps = 2, .B = 4, .C = 32, .K = 1, .seed = 7, .log_every = 100, .save_every = 2, .resume_latest = true, .new_corpus = true });
+    const qs_wave = try state.qstatePathAlloc(gpa, p_cr);
+    defer gpa.free(qs_wave);
+    const wh = try state.readQStateHeader(io, qs_wave);
+    try std.testing.expectEqual(@as(u64, 6), wh.opt_step);
+    try std.testing.expectEqual(@as(u32, 4), wh.B);
+    try std.testing.expectEqual(@as(u64, 256 + 2 * 4 * 32), wh.total_bytes);
 }

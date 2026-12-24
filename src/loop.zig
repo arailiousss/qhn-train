@@ -63,6 +63,7 @@ pub const TrainConfig = struct {
     keep_last: usize = 3,
     reset_on_doc: bool = true,
     resume_latest: bool = false,
+    new_corpus: bool = false,
     fresh_state: bool = false,
     precision: Precision = .bf16,
 };
@@ -155,12 +156,12 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     const mx_ptr: ?*mxfp8.Mxfp8Runner = if (mx_opt != null) &mx_opt.? else null;
 
     if (!cfg.fresh_state and fileExists(io, load_qs)) {
-        const meta = try state.loadContinualState(gpa, io, load_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender);
+        const meta = try state.loadContinualState(gpa, io, load_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, cfg.new_corpus);
         total_bytes = meta.total_bytes;
         best_val_bpb = meta.best_val_bpb;
         if (meta.restored) {
-            std.debug.print("[qhn-train] resumed exact continual state from {s} (opt_step={d}, bytes={d}, best_val={d:.4})\n", .{
-                load_qs, mod.opt_step, total_bytes, best_val_bpb,
+            std.debug.print("[qhn-train] resumed {s} from {s} (opt_step={d}, bytes={d}, best_val={d:.4})\n", .{
+                if (cfg.new_corpus) "Muon moments onto new corpus wave" else "exact continual state", load_qs, mod.opt_step, total_bytes, best_val_bpb,
             });
         }
     }
