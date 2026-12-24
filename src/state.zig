@@ -5,12 +5,13 @@
 //! even `T4` (`~9 GB` continual state) stays below `50 MB` host RAM overhead.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qhn = @import("qhn");
 const corpus = @import("corpus.zig");
 const mxfp8 = @import("mxfp8.zig");
 
 pub const QSTATE_MAGIC: [8]u8 = "QHNST001".*;
-pub const QSTATE_VERSION: u32 = 1;
+pub const QSTATE_VERSION: u32 = 2;
 const STAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub const QStateHeader = extern struct {
@@ -26,14 +27,29 @@ pub const QStateHeader = extern struct {
     opt_step: u64 = 0,
     total_bytes: u64 = 0,
     rng_state: u64 = 0,
+    corpus_hash: u64 = 0,
     best_val_bpb: f64 = 1.0e9,
 };
+
+fn syncParentDir(io: std.Io, path: []const u8) void {
+    if (builtin.os.tag != .linux) return;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch return;
+    defer dir.close(io);
+    _ = std.os.linux.fsync(dir.handle);
+}
 
 pub fn atomicSaveWeights(gpa: std.mem.Allocator, io: std.Io, path: []const u8, lay: qhn.ckpt.Layout, opt_step: u64, W: []const f32) !void {
     const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
     defer gpa.free(tmp);
     try qhn.ckpt.saveWeights(gpa, io, tmp, lay, opt_step, W, null);
+    {
+        const f = try std.Io.Dir.cwd().openFile(io, tmp, .{});
+        defer f.close(io);
+        try f.sync(io);
+    }
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io);
+    syncParentDir(io, path);
 }
 
 /// Atomically updates `dst_path` as a hardlink to `src_path` (`0` bytes copied; survives `src_path` pruning).
@@ -44,6 +60,73 @@ pub fn atomicHardLink(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, 
     try std.Io.Dir.cwd().hardLink(src_path, std.Io.Dir.cwd(), tmp, io, .{});
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), dst_path, io);
+    syncParentDir(io, dst_path);
+}
+
+pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode: u32, has_muon: u32) u64 {
+    const b_u: u64 = B;
+    var sz: u64 = @sizeOf(QStateHeader) + @as(u64, n_lanes) * @sizeOf(corpus.LaneCursor);
+    sz += @as(u64, lay.stateFloats()) * b_u * @sizeOf(f32);
+    if (rtrl_mode == 3) {
+        sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D);
+        sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D >> 5);
+        sz += @as(u64, lay.n2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
+    } else if (rtrl_mode == 1) {
+        sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D) * @sizeOf(u16);
+        sz += @as(u64, lay.n2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
+    }
+    if (has_muon != 0) {
+        sz += (@as(u64, lay.n_total) + 256 + @as(u64, lay.D) + 4 + @as(u64, lay.L) * @as(u64, lay.D) + 8) * @sizeOf(f32);
+    }
+    return sz;
+}
+
+/// Returns `true` iff `ckpt_path` and its companion `.qstate` both exist, parse cleanly, match `(D, L, M, opt_step)`,
+/// and `.qstate` has its exact expected byte length (protecting against power-loss truncation or split-brain `latest`).
+pub fn isCompleteCheckpointPair(gpa: std.mem.Allocator, io: std.Io, ckpt_path: []const u8) bool {
+    const ck = qhn.ckpt.readHeader(gpa, io, ckpt_path) catch return false;
+    const lay = qhn.ckpt.Layout.fromHeader(ck) catch return false;
+    const qs_path = qstatePathAlloc(gpa, ckpt_path) catch return false;
+    defer gpa.free(qs_path);
+    const f = std.Io.Dir.cwd().openFile(io, qs_path, .{}) catch return false;
+    defer f.close(io);
+    const fsz = (f.stat(io) catch return false).size;
+    var hdr: QStateHeader = undefined;
+    const raw = std.mem.asBytes(&hdr);
+    if ((f.readPositionalAll(io, raw, 0) catch return false) != raw.len) return false;
+    if (!std.mem.eql(u8, &hdr.magic, &QSTATE_MAGIC) or hdr.version != QSTATE_VERSION) return false;
+    if (hdr.D != ck.D or hdr.L != ck.L or hdr.M != ck.M or hdr.opt_step != ck.opt_step) return false;
+    return fsz == expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, hdr.has_muon);
+}
+
+/// Resolves the highest intact checkpoint to resume from: prefers `latest.safetensors` when complete,
+/// otherwise scans `out_dir/step_*.safetensors` descending to recover automatically from a split-brain crash.
+pub fn resolveResumeCkpt(gpa: std.mem.Allocator, io: std.Io, out_dir: []const u8, fallback_ckpt: []const u8, require_qstate: bool) ![]u8 {
+    const latest = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{out_dir});
+    const latest_ok = if (require_qstate)
+        isCompleteCheckpointPair(gpa, io, latest)
+    else
+        (qhn.ckpt.readHeader(gpa, io, latest) catch null) != null;
+    if (latest_ok) return latest;
+    gpa.free(latest);
+
+    var ring = CheckpointRing.init(gpa, 1);
+    defer ring.deinit();
+    try ring.seedFromDir(io, out_dir);
+    var i: usize = ring.paths.items.len;
+    while (i > 0) {
+        i -= 1;
+        const cand = ring.paths.items[i];
+        const ok = if (require_qstate)
+            isCompleteCheckpointPair(gpa, io, cand)
+        else
+            (qhn.ckpt.readHeader(gpa, io, cand) catch null) != null;
+        if (ok) {
+            std.debug.print("[qhn-train] recovered intact checkpoint pair -> {s}\n", .{cand});
+            return gpa.dupe(u8, cand);
+        }
+    }
+    return gpa.dupe(u8, fallback_ckpt);
 }
 
 pub const PinnedBuf = struct {
@@ -136,6 +219,7 @@ pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
         .opt_step = mod.opt_step,
         .total_bytes = total_bytes,
         .rng_state = blender.rng_state,
+        .corpus_hash = blender.fingerprint(),
         .best_val_bpb = best_val_bpb,
     };
     try file.writeStreamingAll(io, std.mem.asBytes(&hdr));
@@ -167,8 +251,10 @@ pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
     try dumpDevRegion(io, file, eng, opt.d_vb_state, lay.L * lay.D * @sizeOf(f32), stage);
     try dumpDevRegion(io, file, eng, opt.d_scale_norm, 8 * @sizeOf(f32), stage);
 
+    try file.sync(io);
     file.close(io);
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), qstate_path, io);
+    syncParentDir(io, qstate_path);
 }
 
 pub const RestoredMeta = struct {
@@ -191,18 +277,29 @@ pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
 
     const lay = mod.lay;
     const expect_rtrl: u32 = if (mxfp8.enabled and mx != null) 3 else if (mod.use_rtrl) 1 else 0;
+    const fsz = (try file.stat(io)).size;
+    if (fsz != expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, hdr.has_muon)) return error.TruncatedQState;
+    if (hdr.opt_step != mod.opt_step) {
+        std.debug.print("[qhn-train] ERROR: qstate opt_step={d} != ckpt opt_step={d} (split-brain pair); pass --fresh-state to reset state\n", .{ hdr.opt_step, mod.opt_step });
+        return error.QStateOptStepMismatch;
+    }
     if (hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.B != B or hdr.n_lanes != blender.lanes.len or hdr.has_rtrl != expect_rtrl) {
-        std.debug.print("[qhn-train] qstate shape/precision mismatch (saved {d}xL{d}xM{d} B={d} rtrl={d}, active {d}xL{d}xM{d} B={d} rtrl={d}); starting fresh H_t/Z/Muon\n", .{
+        std.debug.print("[qhn-train] ERROR: qstate shape/precision mismatch (saved {d}xL{d}xM{d} B={d} rtrl={d}, active {d}xL{d}xM{d} B={d} rtrl={d}); pass --fresh-state to reset H_t/Z/Muon\n", .{
             hdr.D, hdr.L, hdr.M, hdr.B, hdr.has_rtrl, lay.D, lay.L, lay.M, B, expect_rtrl,
         });
-        return .{ .restored = false, .total_bytes = hdr.total_bytes, .best_val_bpb = hdr.best_val_bpb };
+        return error.QStateMismatch;
+    }
+    const cur_hash = blender.fingerprint();
+    if (hdr.corpus_hash != cur_hash) {
+        std.debug.print("[qhn-train] ERROR: qstate corpus fingerprint mismatch (saved 0x{x} != active 0x{x}); check --data shard order/sizes or pass --fresh-state\n", .{ hdr.corpus_hash, cur_hash });
+        return error.QStateCorpusMismatch;
     }
 
     const lane_bytes = std.mem.sliceAsBytes(blender.lanes);
     if ((try file.readPositionalAll(io, lane_bytes, off)) != lane_bytes.len) return error.TruncatedQState;
     off += lane_bytes.len;
+    for (blender.lanes) |lc| if (lc.domain_idx >= blender.domains.len) return error.InvalidQState;
     blender.rng_state = hdr.rng_state;
-    mod.opt_step = hdr.opt_step;
 
     const pbuf = try PinnedBuf.alloc(gpa, STAGE_BYTES);
     defer pbuf.free(gpa);

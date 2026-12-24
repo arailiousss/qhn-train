@@ -3,7 +3,7 @@
 [![CI](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml/badge.svg)](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml)
 
 **Pure-Zig production continual pretraining & Blackwell `MXFP8` training harness for [`quaternion-householder-network`](https://github.com/arailiousss/quaternion-householder-network).**  
-Imports canonical lossless `qhn` (`v0.2.0`: `32× Q-GLU`, Real `2D` Householder `128×512`, `Hamilton-4` MTP, `H66`–`H72`) directly via `build.zig.zon` with zero Python, zero core edits, enforced `zig fmt --check` (zero line-packing), and a hard **`<= 4,500` Zig LoC** complexity ceiling (currently **`4,103 / 4,500` LoC**).
+Imports canonical lossless `qhn` (`v0.2.0`: `32× Q-GLU`, Real `2D` Householder `128×512`, `Hamilton-4` MTP, `H66`–`H72`) directly via `build.zig.zon` with zero Python, zero core edits, enforced `zig fmt --check` (zero line-packing), and a hard **`<= 4,500` Zig LoC** complexity ceiling (currently **`4,304 / 4,500` LoC**).
 
 ---
 
@@ -28,9 +28,9 @@ Imports canonical lossless `qhn` (`v0.2.0`: `32× Q-GLU`, Real `2D` Householder 
   - Writes contiguous `<prefix>.bin` + `<prefix>.idx` (`"QHNIDX01"` + `(n_docs + 1) * u64` little-endian offsets) with UTF-8 validation, minimum-length filtering, exact Wyhash deduplication, and `--max-bytes` capping.
 - **Multi-Domain Positional Blender (`src/corpus.zig`):**
   - Streams `10 GB`–`100+ GB` corpora via positional `pread` (`< 4 MB` RAM) with weighted domain mixtures and exact document-boundary lane resets (`mod.resetLane`) or continuous `--pack-docs` packing.
-- **Bit-Exact Continual Checkpointing (`src/state.zig`):**
-  - Crash-safe atomic `.safetensors` weights + `.qstate` binary sidecar (`"QHNST001"`) capturing live `1D`/`2D` `H_t`, `Z_1D` (`BF16` or `MXFP8` `E4M3+UE8M0`), real `Z_2D` (`BF16`), full `Resolvent Muon` moments (`m`, `r`, `c`, `inv_mean_c`, `vb`, `scale_norm`), `opt_step`, `total_bytes`, RNG state, and per-lane cursors.
-  - Streams GPU ↔ disk in `16 MB` chunks, supports `--keep-last N` rotation, and handles `SIGINT`/`SIGTERM` with atomic final flush.
+- **Power-Loss-Safe Bit-Exact Continual Checkpointing (`src/state.zig`):**
+  - `fsync` + parent-dir-synced atomic step-first `.safetensors` + `.qstate` (`"QHNST001"` v2) checkpoints capturing live `1D`/`2D` `H_t`, `Z_1D` (`BF16` or `MXFP8` `E4M3+UE8M0`), real `Z_2D` (`BF16`), full `Resolvent Muon` moments (`m`, `r`, `c`, `inv_mean_c`, `vb`, `scale_norm`), `opt_step`, `total_bytes`, RNG state, 64-bit corpus fingerprint, and per-lane cursors.
+  - Streams GPU ↔ disk in `16 MB` chunks, enforces strict `(opt_step, B, precision, corpus_hash, file_size)` validation on `--resume` (auto-recovering the highest intact `step_*` pair if `latest` is split-brain), supports `--keep-last N` rotation, and handles `SIGINT`/`SIGTERM` with atomic final flush.
 - **Multi-Domain Validation, `4:1` Dyadic Expansion & Model Merging (`src/eval.zig`, `src/loop.zig`):**
   - Zero-contamination `--val-every` with automatic `best.safetensors` tracking, `metrics.jsonl`, `4:1` `expand`, and linear/`SLERP` `merge`.
 
@@ -60,7 +60,7 @@ zig build test
 
 ---
 
-## Architecture & LoC Budget (`4,103 / 4,500` `zig fmt` LoC)
+## Architecture & LoC Budget (`4,304 / 4,500` `zig fmt` LoC)
 
 | File | Responsibility |
 |---|---|

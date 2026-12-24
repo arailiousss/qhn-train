@@ -98,7 +98,11 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     const metrics_path = try std.fmt.allocPrint(gpa, "{s}/metrics.jsonl", .{cfg.out_dir});
     defer gpa.free(metrics_path);
 
-    const load_path = if (cfg.resume_latest and fileExists(io, latest_ckpt)) latest_ckpt else cfg.ckpt_path;
+    const load_path = if (cfg.resume_latest)
+        try state.resolveResumeCkpt(gpa, io, cfg.out_dir, cfg.ckpt_path, !cfg.fresh_state)
+    else
+        try gpa.dupe(u8, cfg.ckpt_path);
+    defer gpa.free(load_path);
     const load_qs = try state.qstatePathAlloc(gpa, load_path);
     defer gpa.free(load_qs);
 
@@ -194,6 +198,40 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
         load_path, m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, @tagName(cfg.precision), cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, blender.domains.len, cfg.out_dir,
     });
 
+    const savePair = struct {
+        fn go(
+            a: std.mem.Allocator,
+            io_h: std.Io,
+            out_dir: []const u8,
+            lat_c: []const u8,
+            lat_q: []const u8,
+            e: *const qhn.gpu.GpuEngine,
+            gm: *const qhn.gpu.GpuModel,
+            cm: *qhn.cpu.CpuModel,
+            o: *const qhn.optim.MuonOptimizer,
+            mxp: ?*const mxfp8.Mxfp8Runner,
+            bst: qhn.cuda.CUdeviceptr,
+            B_u: u32,
+            bl: *const corpus.CorpusBlender,
+            rg: *state.CheckpointRing,
+            tb: u64,
+            bv: f64,
+        ) ![]u8 {
+            e.sync();
+            gm.downloadWeights(e, cm.W);
+            const step_ckpt = try std.fmt.allocPrint(a, "{s}/step_{d:0>8}.safetensors", .{ out_dir, gm.opt_step });
+            errdefer a.free(step_ckpt);
+            const step_qs = try std.fmt.allocPrint(a, "{s}/step_{d:0>8}.qstate", .{ out_dir, gm.opt_step });
+            defer a.free(step_qs);
+            try state.atomicSaveWeights(a, io_h, step_ckpt, cm.lay, gm.opt_step, cm.W);
+            try state.saveContinualState(a, io_h, step_qs, e, gm, o, mxp, bst, B_u, bl, tb, bv);
+            try state.atomicHardLink(a, io_h, step_ckpt, lat_c);
+            try state.atomicHardLink(a, io_h, step_qs, lat_q);
+            try rg.recordAndPrune(io_h, step_ckpt);
+            return step_ckpt;
+        }
+    }.go;
+
     while (true) {
         if (stop_requested.load(.acquire)) {
             std.debug.print("\n[qhn-train] signal received; flushing atomic checkpoint...\n", .{});
@@ -272,28 +310,18 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
         }
 
         if (want_save) {
-            eng.sync();
-            mod.downloadWeights(&eng, m.W);
-            const step_ckpt = try std.fmt.allocPrint(gpa, "{s}/step_{d:0>8}.safetensors", .{ cfg.out_dir, mod.opt_step });
+            const step_ckpt = try savePair(gpa, io, cfg.out_dir, latest_ckpt, latest_qs, &eng, &mod, &m, &opt, mx_ptr, d_bst, cfg.B, &blender, &ring, total_bytes, best_val_bpb);
             defer gpa.free(step_ckpt);
-            const step_qs = try std.fmt.allocPrint(gpa, "{s}/step_{d:0>8}.qstate", .{ cfg.out_dir, mod.opt_step });
-            defer gpa.free(step_qs);
-            try state.atomicSaveWeights(gpa, io, step_ckpt, m.lay, mod.opt_step, m.W);
-            try state.saveContinualState(gpa, io, step_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
-            try state.atomicHardLink(gpa, io, step_ckpt, latest_ckpt);
-            try state.atomicHardLink(gpa, io, step_qs, latest_qs);
-            try ring.recordAndPrune(io, step_ckpt);
             last_saved_step = mod.opt_step;
             std.debug.print("[save] -> {s} (+ .qstate, hardlinked latest)\n", .{step_ckpt});
         }
     }
 
-    // Final atomic flush to `latest.safetensors` + `latest.qstate` (skipped if last step already saved)
+    // Final durable step-first flush -> atomic hardlink `latest.{safetensors,qstate}` (crash-safe at every instruction).
     eng.sync();
     if (mod.opt_step != last_saved_step) {
-        mod.downloadWeights(&eng, m.W);
-        try state.atomicSaveWeights(gpa, io, latest_ckpt, m.lay, mod.opt_step, m.W);
-        try state.saveContinualState(gpa, io, latest_qs, &eng, &mod, &opt, mx_ptr, d_bst, cfg.B, &blender, total_bytes, best_val_bpb);
+        const step_ckpt = try savePair(gpa, io, cfg.out_dir, latest_ckpt, latest_qs, &eng, &mod, &m, &opt, mx_ptr, d_bst, cfg.B, &blender, &ring, total_bytes, best_val_bpb);
+        defer gpa.free(step_ckpt);
     }
     std.debug.print("[qhn-train] saved final -> {s} (opt_step={d}, total_bytes={d})\n", .{ latest_ckpt, mod.opt_step, total_bytes });
 }

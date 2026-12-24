@@ -326,3 +326,67 @@ test "GPU Blackwell MXFP8 exact .qstate resume parity and BF16 step equivalence"
     std.debug.print("[mxfp8 test] resume_max_diff={e:.2} 4step_update_cos={d:.5}\n", .{ max_resume_diff, cos_upd });
     try std.testing.expect(cos_upd > 0.90);
 }
+
+test "GPU crash-safe resume recovers from split-brain latest and rejects mismatched corpus or batch" {
+    if (!qhn.build_options.enable_cuda) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    const unit = "Crash-safe power-loss split-brain recovery and corpus fingerprint verification! ";
+    var txt_buf: [unit.len * 16]u8 = undefined;
+    for (0..16) |i| @memcpy(txt_buf[i * unit.len ..][0..unit.len], unit);
+    const data_a = try std.fmt.allocPrint(gpa, "{s}/a.txt", .{dir_path});
+    defer gpa.free(data_a);
+    const data_b = try std.fmt.allocPrint(gpa, "{s}/b.txt", .{dir_path});
+    defer gpa.free(data_b);
+    for ([_][]const u8{ data_a, data_b }, [_]usize{ txt_buf.len, txt_buf.len - 17 }) |p, n| {
+        const f = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, txt_buf[0..n]);
+    }
+
+    var base = try qhn.cpu.CpuModel.initRandom(gpa, 32, 4, 8, 88);
+    defer base.deinit(gpa);
+    const ckpt_p = try std.fmt.allocPrint(gpa, "{s}/base.safetensors", .{dir_path});
+    defer gpa.free(ckpt_p);
+    try state.atomicSaveWeights(gpa, io, ckpt_p, base.lay, 0, base.W);
+
+    const dir_ref = try std.fmt.allocPrint(gpa, "{s}/ref", .{dir_path});
+    defer gpa.free(dir_ref);
+    const dir_crash = try std.fmt.allocPrint(gpa, "{s}/crash", .{dir_path});
+    defer gpa.free(dir_crash);
+
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_a, .out_dir = dir_ref, .steps = 4, .B = 2, .C = 32, .K = 1, .seed = 7, .log_every = 100, .save_every = 2 });
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_a, .out_dir = dir_crash, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 7, .log_every = 100, .save_every = 1 });
+
+    // Simulate power loss mid-hardlink: `latest.safetensors` points to step 2 while `latest.qstate` is still at step 1 (split-brain!).
+    const step1_qs = try std.fmt.allocPrint(gpa, "{s}/step_00000001.qstate", .{dir_crash});
+    defer gpa.free(step1_qs);
+    const lat_qs = try std.fmt.allocPrint(gpa, "{s}/latest.qstate", .{dir_crash});
+    defer gpa.free(lat_qs);
+    try state.atomicHardLink(gpa, io, step1_qs, lat_qs);
+
+    // 1. Mismatched corpus or batch must fail loudly instead of silently resetting state.
+    try std.testing.expectError(error.QStateCorpusMismatch, loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_b, .out_dir = dir_crash, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 7, .log_every = 100, .save_every = 2, .resume_latest = true }));
+    try std.testing.expectError(error.QStateMismatch, loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_a, .out_dir = dir_crash, .steps = 2, .B = 4, .C = 32, .K = 1, .seed = 7, .log_every = 100, .save_every = 2, .resume_latest = true }));
+
+    // 2. Resuming with matching corpus auto-recovers intact `step_00000002` pair and finishes bit-identically to uninterrupted 4-step ref!
+    try loop.runTrain(gpa, io, .{ .ckpt_path = ckpt_p, .data_spec = data_a, .out_dir = dir_crash, .steps = 2, .B = 2, .C = 32, .K = 1, .seed = 7, .log_every = 100, .save_every = 2, .resume_latest = true });
+
+    const p_ref = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_ref});
+    defer gpa.free(p_ref);
+    const p_cr = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{dir_crash});
+    defer gpa.free(p_cr);
+    var m_ref = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_ref, true);
+    defer m_ref.deinit(gpa);
+    var m_cr = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_cr, true);
+    defer m_cr.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 4), m_cr.opt_step);
+    var max_diff: f32 = 0.0;
+    for (m_ref.W, m_cr.W) |a, b| max_diff = @max(max_diff, @abs(a - b));
+    try std.testing.expectEqual(@as(f32, 0.0), max_diff);
+}

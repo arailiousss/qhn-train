@@ -191,6 +191,18 @@ pub const CorpusBlender = struct {
         self.gpa.free(self.scratch);
     }
 
+    /// Deterministic 64-bit fingerprint of domain count, order, byte sizes, and doc counts for `--resume` safety.
+    pub fn fingerprint(self: *const CorpusBlender) u64 {
+        var h = std.hash.Wyhash.init(0x51484e5f434f5250);
+        const n: u64 = self.domains.len;
+        h.update(std.mem.asBytes(&n));
+        for (self.domains) |d| {
+            h.update(std.mem.asBytes(&d.bin_size));
+            h.update(std.mem.asBytes(&d.n_docs));
+        }
+        return h.final();
+    }
+
     fn readCached(self: *CorpusBlender, lane_i: usize, dom_i: u32, file_off: u64, dst: []u8) !usize {
         const dom = &self.domains[dom_i];
         if (dst.len >= READ_AHEAD) return dom.bin_file.readPositionalAll(self.io, dst, file_off);
