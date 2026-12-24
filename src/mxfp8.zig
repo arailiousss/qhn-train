@@ -92,6 +92,8 @@ const BlackwellMxfp8Runner = struct {
     k_quant: cu.CUfunction = null,
     k_quant_dual: cu.CUfunction = null,
     k_rtrl1d: cu.CUfunction = null,
+    k_muon_nest_bf16: cu.CUfunction = null,
+    k_muon_norm_bf16: cu.CUfunction = null,
     lt: cublasLtHandle_t = null,
     pref: cublasLtMatmulPreference_t = null,
     d_ws: cu.CUdeviceptr = 0,
@@ -104,8 +106,6 @@ const BlackwellMxfp8Runner = struct {
     d_sf_c: cu.CUdeviceptr = 0,
     d_w_pool: cu.CUdeviceptr = 0,
     d_wsf_pool: cu.CUdeviceptr = 0,
-    w_e4_n: WSlot = .{},
-    w_e4_t: WSlot = .{},
     w_in_n: [MAX_LAYERS]WSlot = @splat(.{}),
     w_in_t: [MAX_LAYERS]WSlot = @splat(.{}),
     w_out_n: [MAX_LAYERS]WSlot = @splat(.{}),
@@ -144,6 +144,8 @@ const BlackwellMxfp8Runner = struct {
         cu.checkCu(cu.cuModuleGetFunction(&self.k_quant, self.cmod, "quant_mxfp8_bf16"), "quant_mxfp8_bf16");
         cu.checkCu(cu.cuModuleGetFunction(&self.k_quant_dual, self.cmod, "quant_mxfp8_dual_bf16"), "quant_mxfp8_dual_bf16");
         cu.checkCu(cu.cuModuleGetFunction(&self.k_rtrl1d, self.cmod, "rtrl_q1d_fused_update_mxfp8"), "rtrl_q1d_fused_update_mxfp8");
+        cu.checkCu(cu.cuModuleGetFunction(&self.k_muon_nest_bf16, self.cmod, "muon_nesterov_sq_bf16"), "muon_nesterov_sq_bf16");
+        cu.checkCu(cu.cuModuleGetFunction(&self.k_muon_norm_bf16, self.cmod, "muon_norm_to_f16_bf16"), "muon_norm_to_f16_bf16");
 
         cu.checkCu(cublasLtCreate(&self.lt), "cublasLtCreate");
         cu.checkCu(cublasLtMatmulPreferenceCreate(&self.pref), "cublasLtPref");
@@ -166,7 +168,7 @@ const BlackwellMxfp8Runner = struct {
         cu.checkCu(cu.cuMemsetD8Async(self.d_sf_b, 127, sf_sz, eng.stream), "lt_sfb_z");
         cu.checkCu(cu.cuMemsetD8Async(self.d_sf_c, 127, sf_sz, eng.stream), "lt_sfc_z");
 
-        // Pre-allocate once-per-step MXFP8 weight cache (`W_N` + `W_T`, sf initialized to 127).
+        // Pre-allocate once-per-step MXFP8 weight cache (`E4` runs in BF16).
         var w_off: usize = 0;
         var sf_off: usize = 0;
         const plan = struct {
@@ -182,8 +184,6 @@ const BlackwellMxfp8Runner = struct {
                 s.sf += sp;
             }
         };
-        self.w_e4_n = plan.go(&w_off, &sf_off, 1024, lay.D);
-        self.w_e4_t = plan.go(&w_off, &sf_off, lay.D, 1024);
         for (0..lay.L) |l| {
             const rows = lay.wInRows(l);
             self.w_in_n[l] = plan.go(&w_off, &sf_off, rows, lay.D);
@@ -198,14 +198,16 @@ const BlackwellMxfp8Runner = struct {
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_w_pool, w_off), "lt_w_pool");
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_wsf_pool, sf_off), "lt_wsf_pool");
         cu.checkCu(cu.cuMemsetD8Async(self.d_wsf_pool, 127, sf_off, eng.stream), "lt_wsf_z");
-        plan.addBase(&self.w_e4_n, self.d_w_pool, self.d_wsf_pool);
-        plan.addBase(&self.w_e4_t, self.d_w_pool, self.d_wsf_pool);
         for (0..lay.L) |l| {
             for ([_]*WSlot{
-                &self.w_in_n[l],   &self.w_in_t[l],
-                &self.w_out_n[l],  &self.w_out_t[l],
-                &self.w_gu_n[l],   &self.w_gu_t[l],
-                &self.w_down_n[l], &self.w_down_t[l],
+                &self.w_in_n[l],
+                &self.w_in_t[l],
+                &self.w_out_n[l],
+                &self.w_out_t[l],
+                &self.w_gu_n[l],
+                &self.w_gu_t[l],
+                &self.w_down_n[l],
+                &self.w_down_t[l],
             }) |s| plan.addBase(s, self.d_w_pool, self.d_wsf_pool);
         }
 
@@ -313,12 +315,6 @@ const BlackwellMxfp8Runner = struct {
     fn quantizeWeightsOnce(self: *const BlackwellMxfp8Runner, eng: *gpu.GpuEngine, mod: *const gpu.GpuModel) void {
         const lay = mod.lay;
         const D: u32 = @intCast(lay.D);
-        const qd: u32 = D >> 2;
-        const mark = eng.work_arena.mark();
-        defer eng.work_arena.resetTo(mark);
-        const d_E4 = eng.work_arena.alloc(1024 * lay.D * @sizeOf(u16));
-        cu.launch(eng.k.hamilton_e_expand_bf16, .{ (256 * qd + 255) / 256, 1, 1 }, 256, eng.stream, .{ ptrOff(mod.d_W_bf16, lay.offE(), 2), d_E4, D }, "ham_e_exp");
-        self.quantDual(eng, d_E4, self.w_e4_n, self.w_e4_t, 1024, D);
         for (0..lay.L) |l| {
             self.quantDual(eng, ptrOff(mod.d_W_bf16, lay.offWIn(l), 2), self.w_in_n[l], self.w_in_t[l], @intCast(lay.wInRows(l)), D);
             self.quantDual(eng, ptrOff(mod.d_W_bf16, lay.offWOut(l), 2), self.w_out_n[l], self.w_out_t[l], D, D);
@@ -510,8 +506,10 @@ const BlackwellMxfp8Runner = struct {
         const mtp_mark = wa.mark();
         const d_scores = wa.alloc(t_u * 1024 * 4);
         const d_dScores = wa.alloc(t_u * 1024 * 2);
+        const d_E4 = wa.alloc(1024 * d_u * 2);
         const d_dE4 = wa.alloc(1024 * d_u * 4);
-        self.linGemmCachedB(eng, T, 1024, D, d_Xn_L, self.w_e4_n, 0.0, d_scores, false);
+        cu.launch(eng.k.hamilton_e_expand_bf16, .{ (256 * qd + 255) / 256, 1, 1 }, 256, eng.stream, .{ ptrOff(mod.d_W_bf16, lay.offE(), 2), d_E4, D }, "ham_e_exp");
+        cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, 1024, D, 1.0, d_Xn_L, cu.CUDA_R_16BF, d_E4, cu.CUDA_R_16BF, 0.0, d_scores, cu.CUDA_R_32F);
         cu.launch(eng.k.softmax_ce_fwd_bwd, .{ (T * 4 + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_scores, d_tgt, d_loss_out, d_dScores, T, C, @as(u32, 4), @as(u32, 1), quat.MTP_WEIGHTS[1], quat.MTP_WEIGHTS[2], quat.MTP_WEIGHTS[3] }, "softmax_ce");
 
         const grad_beta: f32 = if (accum_grad) 1.0 else 0.0;
@@ -521,10 +519,9 @@ const BlackwellMxfp8Runner = struct {
         }
         const slot_c = WSlot{ .e4 = self.d_buf_c, .sf = self.d_sf_c };
         const slot_a = WSlot{ .e4 = self.d_buf_a, .sf = self.d_sf_a };
-        self.quantDual(eng, d_dScores, slot_c, slot_a, T, 1024);
-        self.linGemmDwPreA(eng, 1024, D, T, d_Xn_L, 0.0, d_dE4);
+        cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 1024, D, T, 1.0, d_dScores, cu.CUDA_R_16BF, d_Xn_L, cu.CUDA_R_16BF, 0.0, d_dE4, cu.CUDA_R_32F);
         cu.launch(eng.k.hamilton_de_fold_f32, .{ (256 * qd + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_dE4, ptrOff(mod.d_grad_f32, lay.offE(), 4), D }, "ham_de_fold");
-        self.linGemmDxPreC(eng, T, D, 1024, self.w_e4_t, d_proj);
+        cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, T, D, 1024, 1.0, d_dScores, cu.CUDA_R_16BF, d_E4, cu.CUDA_R_16BF, 0.0, d_proj, cu.CUDA_R_32F);
         wa.resetTo(mtp_mark);
 
         const d_dX = wa.alloc(td_f32);
@@ -653,6 +650,93 @@ const BlackwellMxfp8Runner = struct {
         cu.checkCu(cu.cuStreamWaitEvent(eng.stream, eng.ev_rtrl_done, 0), "wait_rtrl_done");
     }
 
+    /// Runs Resolvent Muon with in-place BF16 matrix momentum (`-50%` nest/norm DRAM bandwidth)
+    /// while keeping `E`/`b_g` Factored Resolvent Adam in FP32 and `PE-3+1` in FP16.
+    fn enqueueMuonUpdateBf16(self: *const BlackwellMxfp8Runner, eng: *gpu.GpuEngine, model: *const gpu.GpuModel, opt: *const optim.MuonOptimizer, inv_toks: f32, cfg: optim.MuonConfig) void {
+        const D: u32 = @intCast(self.lay.D);
+        const L: u32 = @intCast(self.lay.L);
+        const inv_D: f32 = 1.0 / @as(f32, @floatFromInt(D));
+        const sigma0_sq: f32 = cfg.eps * cfg.eps;
+        const n_emb: u32 = 256 * D;
+        const n_dec: u32 = @intCast(self.lay.n_decay);
+        const n_bias: u32 = @intCast(self.lay.n_total - self.lay.n_decay);
+        const lr_e: f32 = cfg.lr / @sqrt(@as(f32, @floatFromInt(D)));
+        const lr_b: f32 = cfg.lr / @sqrt(@as(f32, @floatFromInt(L)));
+        const d_m_bf16: cu.CUdeviceptr = opt.d_m_f32 + @as(usize, n_emb) * @sizeOf(f32);
+
+        cu.checkCu(cu.cuMemsetD32Async(opt.d_partial_sq, 0, 256, eng.stream), "z gsq");
+        cu.launch(eng.k.resolvent_adam_row_stats, .{ 64, 1, 1 }, 128, eng.stream, .{ model.d_grad_f32, inv_toks, opt.d_r_state, @as(u32, 256), D, inv_D, cfg.beta2 }, "radam_r");
+        cu.launch(eng.k.resolvent_adam_col_stats, .{ (D + 31) / 32, 1, 1 }, 256, eng.stream, .{ model.d_grad_f32, inv_toks, opt.d_c_state, D, cfg.beta2 }, "radam_c");
+        cu.launch(eng.k.resolvent_adam_col_mean, .{ 1, 1, 1 }, 256, eng.stream, .{ opt.d_c_state, opt.d_inv_mean_c, D, inv_D, sigma0_sq }, "radam_cm");
+        cu.launch(eng.k.muon_radam_emb_bias, .{ (n_emb + n_bias + 255) / 256, 1, 1 }, 256, eng.stream, .{ model.d_W_f32, model.d_W_bf16, model.d_grad_f32, opt.d_m_f32, opt.d_r_state, opt.d_c_state, opt.d_inv_mean_c, opt.d_vb_state, inv_toks, opt.d_partial_sq, n_emb, n_dec, n_bias, D, lr_e, lr_b, cfg.beta1, cfg.beta2, sigma0_sq, cfg.wd, opt.emb_lr_mult, opt.d_layer_mults }, "radam_upd");
+
+        const mark = eng.work_arena.mark();
+        defer eng.work_arena.resetTo(mark);
+        const target_elems: usize = @as(usize, if (D >= 2048) 16 else 64) * self.lay.D * self.lay.D;
+        var max_elems: usize = 1;
+        var max_a_elems: usize = 1;
+        var max_batch: usize = 1;
+        for (opt.groups[0..opt.n_groups]) |grp| {
+            const r_u: usize = grp.R;
+            const chunk_cap: usize = @max(@as(usize, 1), target_elems / (r_u * self.lay.D));
+            const b_cnt: usize = @min(@as(usize, grp.n), chunk_cap);
+            max_elems = @max(max_elems, b_cnt * r_u * self.lay.D);
+            max_a_elems = @max(max_a_elems, b_cnt * r_u * r_u);
+            max_batch = @max(max_batch, b_cnt);
+        }
+        const d_scratch = eng.work_arena.alloc(max_a_elems * 2 * @sizeOf(u16) + 256);
+        const d_X0_16 = eng.work_arena.alloc(max_elems * @sizeOf(u16));
+        const d_X1_16 = eng.work_arena.alloc(max_elems * @sizeOf(u16));
+        const d_psq = eng.work_arena.alloc(@max(max_batch * 32, @as(usize, 1024)) * @sizeOf(f32));
+
+        const mu_beta: f32 = 0.95;
+        for (opt.groups[0..opt.n_groups]) |grp| {
+            const chunk_cap: u32 = @intCast(@max(@as(usize, 1), target_elems / (@as(usize, grp.R) * self.lay.D)));
+            var gi: u32 = 0;
+            while (gi < grp.n) : (gi += chunk_cap) {
+                const cnt = @min(chunk_cap, grp.n - gi);
+                const d_offs = grp.d_offs + @as(u64, gi) * @sizeOf(u64);
+                const d_mults = grp.d_mults + @as(u64, gi) * @sizeOf(f32);
+                const R = grp.R;
+                const mat_elems: u32 = R * D;
+                const l2_sub: u32 = @max(@as(u32, 1), (8 * 1024 * 1024) / mat_elems);
+                var mi: u32 = 0;
+                while (mi < cnt) : (mi += l2_sub) {
+                    const sc: u32 = @min(l2_sub, cnt - mi);
+                    const n_by: u32 = @min(@as(u32, 256), @max(@as(u32, 16), (512 + sc - 1) / sc));
+                    const sub_offs = d_offs + @as(u64, mi) * @sizeOf(u64);
+                    cu.launch(self.k_muon_nest_bf16, .{ sc, n_by, 1 }, 256, eng.stream, .{ model.d_grad_f32, d_m_bf16, n_emb, inv_toks, sub_offs, d_psq, opt.d_partial_sq, mat_elems, mu_beta, n_by }, "muon_nest_bf16");
+                    cu.launch(self.k_muon_norm_bf16, .{ sc, n_by, 1 }, 256, eng.stream, .{ model.d_grad_f32, d_m_bf16, n_emb, inv_toks, sub_offs, d_psq, d_X0_16 + @as(u64, mi) * @as(u64, mat_elems) * @sizeOf(u16), mat_elems, mu_beta, n_by }, "muon_norm_bf16");
+                }
+                const st_a: usize = @as(usize, R) * @as(usize, R);
+                const tot_a: usize = @as(usize, cnt) * st_a;
+                const d_A_16 = d_scratch;
+                const d_B_16 = d_scratch + ((tot_a * @sizeOf(u16) + 255) & ~@as(usize, 255));
+                const n_blk: u32 = (R + 127) >> 7;
+                const n_tri: u32 = n_blk * (n_blk + 1) / 2;
+                const n_gblks: u32 = n_blk * ((D + 127) >> 7);
+                const lr_muon: f32 = cfg.lr * @sqrt(@as(f32, @floatFromInt(R)) / @as(f32, @floatFromInt(D))) / @sqrt(@as(f32, @floatFromInt(self.lay.L)));
+                const lr_wd: f32 = lr_muon * cfg.wd;
+                var d_cur = d_X0_16;
+                var d_nxt = d_X1_16;
+                for (optim.POLAR_EXPRESS_COEFFS, 0..) |pe, si| {
+                    if (pe[2] == 0.0) {
+                        cu.launch(eng.k.muon_syrk_f16, .{ n_tri, cnt, 1 }, 256, eng.stream, .{ d_cur, @as(cu.CUdeviceptr, 0), d_B_16, R, D, pe[1], @as(f32, 0.0), pe[0] }, "muon_syrk_c");
+                    } else {
+                        cu.launch(eng.k.muon_syrk_f16, .{ n_tri, cnt, 1 }, 256, eng.stream, .{ d_cur, @as(cu.CUdeviceptr, 0), d_A_16, R, D, @as(f32, 1.0), @as(f32, 0.0), @as(f32, 0.0) }, "muon_syrk_a");
+                        cu.launch(eng.k.muon_syrk_f16, .{ n_tri, cnt, 1 }, 256, eng.stream, .{ d_A_16, d_A_16, d_B_16, R, R, pe[2], pe[1], pe[0] }, "muon_syrk_b");
+                    }
+                    if (si + 1 == optim.NS_STEPS) {
+                        cu.launch(eng.k.muon_gemm_f16, .{ n_gblks, cnt, 1 }, 256, eng.stream, .{ d_B_16, d_cur, @as(cu.CUdeviceptr, 0), model.d_W_f32, model.d_W_bf16, d_offs, d_mults, R, D, lr_muon, lr_wd }, "muon_gemm_apply");
+                    } else {
+                        cu.launch(eng.k.muon_gemm_f16, .{ n_gblks, cnt, 1 }, 256, eng.stream, .{ d_B_16, d_cur, d_nxt, @as(cu.CUdeviceptr, 0), @as(cu.CUdeviceptr, 0), @as(cu.CUdeviceptr, 0), @as(cu.CUdeviceptr, 0), R, D, @as(f32, 0.0), @as(f32, 0.0) }, "muon_gemm");
+                        std.mem.swap(cu.CUdeviceptr, &d_cur, &d_nxt);
+                    }
+                }
+            }
+        }
+    }
+
     fn enqueueBody(self: *BlackwellMxfp8Runner, eng: *gpu.GpuEngine, mod: *const gpu.GpuModel, opt: *const optim.MuonOptimizer, d_batch_state: cu.CUdeviceptr, B: u32, C: u32, K: u32, cfg: optim.MuonConfig) void {
         const tile_toks: usize = @as(usize, B) * @as(usize, C);
         const t_u32: u32 = B * C * K;
@@ -663,7 +747,7 @@ const BlackwellMxfp8Runner = struct {
             const off = ki * tile_toks;
             self.enqueueForwardBackwardDevice(eng, mod, opt.d_step_seq + off * @sizeOf(i16), opt.d_step_tgt + off * @sizeOf(i32), d_batch_state, B, C, ki > 0, opt.d_step_loss + off * @sizeOf(f32));
         }
-        opt.enqueueMuonUpdate(eng, mod, inv_toks, cfg);
+        self.enqueueMuonUpdateBf16(eng, mod, opt, inv_toks, cfg);
         cu.launch(eng.k.finalize_step_telemetry, .{ 1, 1, 1 }, 256, eng.stream, .{ opt.d_partial_sq, opt.d_step_loss, opt.d_scale_norm, @as(u32, 256), t_u32, inv_toks }, "telem");
     }
 

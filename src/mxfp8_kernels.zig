@@ -8,6 +8,7 @@ const Quat = ptx.Quat;
 
 var sm_tr_buf: [32 * 33]u16 align(128) addrspace(.shared) = undefined;
 var sm_rtrl1d_buf: [16512]u16 align(128) addrspace(.shared) = undefined;
+var sm_muon_sq: [8]f32 align(128) addrspace(.shared) = undefined;
 
 inline fn emitMxfp8Quad(
     v0: f32,
@@ -378,5 +379,118 @@ export fn rtrl_q1d_fused_update_mxfp8(
                 }
             }
         }
+    }
+}
+
+export fn muon_nesterov_sq_bf16(
+    noalias grad_f32: [*]addrspace(.global) const f32,
+    noalias m_bf16: [*]addrspace(.global) u16,
+    m_base_elem: u32,
+    s: f32,
+    noalias mat_offs: [*]addrspace(.global) const u64,
+    noalias out_part_sq: [*]addrspace(.global) f32,
+    noalias out_g_sq: [*]addrspace(.global) f32,
+    mat_elems: u32,
+    beta1: f32,
+    n_by: u32,
+) callconv(.nvptx_kernel) void {
+    const mat = ptx.ctaidX();
+    const blk = ptx.ctaidY();
+    const tid = ptx.tidX();
+    const warp = tid >> 5;
+    const lane = tid & 31;
+    const src_base: usize = @intCast(mat_offs[mat]);
+    const m_ptr: u64 = @intFromPtr(m_bf16);
+    const m_sub: u64 = m_base_elem;
+    const n4: u32 = mat_elems >> 2;
+    const stride: u32 = n_by * 256;
+    const one_m_b: f32 = 1.0 - beta1;
+    var iv: u32 = blk * 256 + tid;
+    var acc: f32 = 0.0;
+    var gsq: f32 = 0.0;
+    while (iv < n4) : (iv += stride) {
+        const sidx = src_base + @as(usize, iv) * 4;
+        const midx: u64 = @as(u64, sidx) - m_sub;
+        const gq = ptx.ldQuat(grad_f32, sidx);
+        const mp = ptx.ldGlobalV2U32(m_ptr + midx * 2);
+        const m01 = ptx.unpackBf16x2(mp[0]);
+        const m23 = ptx.unpackBf16x2(mp[1]);
+        const g0 = gq.r * s;
+        const g1 = gq.x * s;
+        const g2 = gq.y * s;
+        const g3 = gq.z * s;
+        gsq = ptx.fmaF32(g0, g0, ptx.fmaF32(g1, g1, ptx.fmaF32(g2, g2, ptx.fmaF32(g3, g3, gsq))));
+        const mr = ptx.fmaF32(beta1, m01[0], one_m_b * g0);
+        const mx = ptx.fmaF32(beta1, m01[1], one_m_b * g1);
+        const my = ptx.fmaF32(beta1, m23[0], one_m_b * g2);
+        const mz = ptx.fmaF32(beta1, m23[1], one_m_b * g3);
+        ptx.stGlobalV2U32(m_ptr + midx * 2, .{ ptx.packBf16x2(mr, mx), ptx.packBf16x2(my, mz) });
+        const br = ptx.fmaF32(beta1, mr, one_m_b * g0);
+        const bx = ptx.fmaF32(beta1, mx, one_m_b * g1);
+        const by = ptx.fmaF32(beta1, my, one_m_b * g2);
+        const bz = ptx.fmaF32(beta1, mz, one_m_b * g3);
+        acc = ptx.fmaF32(br, br, ptx.fmaF32(bx, bx, ptx.fmaF32(by, by, ptx.fmaF32(bz, bz, acc))));
+    }
+    const sm = ptx.smemPtrU32(&sm_muon_sq);
+    const ws = ptx.warpSumF32(acc);
+    const wgs = ptx.warpSumF32(gsq);
+    if (lane == 0) {
+        ptx.stSharedF32(sm, warp, ws);
+        if (wgs != 0.0) ptx.redAddGlobalF32(@intFromPtr(out_g_sq + ((mat * n_by + blk) & 255)), wgs);
+    }
+    ptx.barSync();
+    if (tid == 0) {
+        var tot: f32 = 0.0;
+        inline for (0..8) |w| tot += ptx.ldSharedF32(sm, @as(u32, @intCast(w)));
+        out_part_sq[@as(usize, mat) * @as(usize, n_by) + @as(usize, blk)] = tot;
+    }
+}
+
+export fn muon_norm_to_f16_bf16(
+    noalias grad_f32: [*]addrspace(.global) const f32,
+    noalias m_bf16: [*]addrspace(.global) const u16,
+    m_base_elem: u32,
+    s: f32,
+    noalias mat_offs: [*]addrspace(.global) const u64,
+    noalias part_sq: [*]addrspace(.global) const f32,
+    noalias out_X_f16: [*]addrspace(.global) u16,
+    mat_elems: u32,
+    beta1: f32,
+    n_by: u32,
+) callconv(.nvptx_kernel) void {
+    const mat = ptx.ctaidX();
+    const blk = ptx.ctaidY();
+    const tid = ptx.tidX();
+    const lane = tid & 31;
+    var p_loc: f32 = 0.0;
+    const pbase: usize = @as(usize, mat) * @as(usize, n_by);
+    var pi: u32 = lane;
+    while (pi < n_by) : (pi += 32) p_loc += part_sq[pbase + pi];
+    const tot = ptx.warpSumF32(p_loc);
+    const inv_n = ptx.rsqrtExactF32(tot * (1.02 * 1.02) + 1.0e-12);
+    const src_base: usize = @intCast(mat_offs[mat]);
+    const dst_base: usize = @as(usize, mat) * @as(usize, mat_elems);
+    const m_ptr: u64 = @intFromPtr(m_bf16);
+    const m_sub: u64 = m_base_elem;
+    const n8: u32 = mat_elems >> 3;
+    const stride: u32 = n_by * 256;
+    const one_m_b: f32 = 1.0 - beta1;
+    var iv: u32 = blk * 256 + tid;
+    while (iv < n8) : (iv += stride) {
+        const off = @as(usize, iv) * 8;
+        const sidx = src_base + off;
+        const g0 = ptx.ldQuatCs(grad_f32, sidx);
+        const g1 = ptx.ldQuatCs(grad_f32, sidx + 4);
+        const mv = ptx.ldGlobalV4U32(m_ptr + (@as(u64, sidx) - m_sub) * 2);
+        const m01 = ptx.unpackBf16x2(mv[0]);
+        const m23 = ptx.unpackBf16x2(mv[1]);
+        const m45 = ptx.unpackBf16x2(mv[2]);
+        const m67 = ptx.unpackBf16x2(mv[3]);
+        ptx.stGlobalV4U32Cs(@intFromPtr(out_X_f16 + dst_base + off), .{
+            ptx.packF16x2(ptx.fmaF32(beta1, m01[0], one_m_b * (g0.r * s)) * inv_n, ptx.fmaF32(beta1, m01[1], one_m_b * (g0.x * s)) * inv_n),
+            ptx.packF16x2(ptx.fmaF32(beta1, m23[0], one_m_b * (g0.y * s)) * inv_n, ptx.fmaF32(beta1, m23[1], one_m_b * (g0.z * s)) * inv_n),
+            ptx.packF16x2(ptx.fmaF32(beta1, m45[0], one_m_b * (g1.r * s)) * inv_n, ptx.fmaF32(beta1, m45[1], one_m_b * (g1.x * s)) * inv_n),
+            ptx.packF16x2(ptx.fmaF32(beta1, m67[0], one_m_b * (g1.y * s)) * inv_n, ptx.fmaF32(beta1, m67[1], one_m_b * (g1.z * s)) * inv_n),
+        });
     }
 }

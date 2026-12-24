@@ -44,6 +44,20 @@ pub inline fn smemPtrU32(ptr: anytype) u32 {
 pub inline fn fmaF32(a: f32, b: f32, c: f32) f32 {
     return @mulAdd(f32, a, b, c);
 }
+pub inline fn rsqrtExactF32(x: f32) f32 {
+    return asm ("rsqrt.approx.f32 %[r], %[x];"
+        : [r] "=f" (-> f32),
+        : [x] "f" (x),
+    );
+}
+pub inline fn warpSumF32(val: f32) f32 {
+    var v = val;
+    v += shflXorF32(v, 16);
+    v += shflXorF32(v, 8);
+    v += shflXorF32(v, 4);
+    v += shflXorF32(v, 2);
+    return v + shflXorF32(v, 1);
+}
 pub inline fn shflXorF32(val: f32, mask: u32) f32 {
     return asm volatile ("shfl.sync.bfly.b32 %[r], %[v], %[m], 31, 0xffffffff;"
         : [r] "=f" (-> f32),
@@ -85,6 +99,20 @@ pub inline fn unpackF16x2(v: u32) [2]f32 {
 }
 pub inline fn unpackBf16x2(v: u32) [2]f32 {
     return .{ @bitCast(v << 16), @bitCast(v & 0xffff0000) };
+}
+pub inline fn packBf16x2(lo: f32, hi: f32) u32 {
+    return asm ("cvt.rn.bf16x2.f32 %[r], %[hi], %[lo];"
+        : [r] "=r" (-> u32),
+        : [hi] "f" (hi),
+          [lo] "f" (lo),
+    );
+}
+pub inline fn packF16x2(lo: f32, hi: f32) u32 {
+    return asm ("cvt.rn.f16x2.f32 %[r], %[hi], %[lo];"
+        : [r] "=r" (-> u32),
+        : [hi] "f" (hi),
+          [lo] "f" (lo),
+    );
 }
 pub inline fn packE4m3x2(lo: f32, hi: f32) u16 {
     return asm ("cvt.rn.satfinite.e4m3x2.f32 %[r], %[hi], %[lo];"
@@ -164,6 +192,19 @@ pub inline fn ldSharedV4U32(a: u32) [4]u32 {
     );
     return .{ r0, r1, r2, r3 };
 }
+pub inline fn ldSharedF32(base: u32, idx: u32) f32 {
+    return asm volatile ("ld.shared.f32 %[r], [%[a]];"
+        : [r] "=f" (-> f32),
+        : [a] "r" (base + (idx << 2)),
+    );
+}
+pub inline fn stSharedF32(base: u32, idx: u32, v: f32) void {
+    asm volatile ("st.shared.f32 [%[a]], %[v];"
+        :
+        : [a] "r" (base + (idx << 2)),
+          [v] "f" (v),
+    );
+}
 
 // --- Global memory loads, stores, atomics & cp.async ---
 pub inline fn redAddGlobalF32(a: u64, v: f32) void {
@@ -199,6 +240,52 @@ pub inline fn stGlobalV4U32(a: u64, v: [4]u32) void {
           [v2] "r" (v[2]),
           [v3] "r" (v[3]),
     );
+}
+pub inline fn stGlobalV2U32(a: u64, v: [2]u32) void {
+    asm volatile ("st.global.v2.u32 [%[a]], {%[v0], %[v1]};"
+        :
+        : [a] "l" (a),
+          [v0] "r" (v[0]),
+          [v1] "r" (v[1]),
+    );
+}
+pub inline fn ldGlobalV4U32(a: u64) [4]u32 {
+    var r0: u32 = undefined;
+    var r1: u32 = undefined;
+    var r2: u32 = undefined;
+    var r3: u32 = undefined;
+    asm volatile ("ld.global.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[a]];"
+        : [r0] "=r" (r0),
+          [r1] "=r" (r1),
+          [r2] "=r" (r2),
+          [r3] "=r" (r3),
+        : [a] "l" (a),
+    );
+    return .{ r0, r1, r2, r3 };
+}
+pub inline fn stGlobalV4U32Cs(a: u64, v: [4]u32) void {
+    asm volatile ("st.global.cs.v4.u32 [%[a]], {%[v0], %[v1], %[v2], %[v3]};"
+        :
+        : [a] "l" (a),
+          [v0] "r" (v[0]),
+          [v1] "r" (v[1]),
+          [v2] "r" (v[2]),
+          [v3] "r" (v[3]),
+    );
+}
+pub inline fn ldQuatCs(ptr: [*]addrspace(.global) const f32, off: usize) Quat {
+    var r: f32 = undefined;
+    var x: f32 = undefined;
+    var y: f32 = undefined;
+    var z: f32 = undefined;
+    asm volatile ("ld.global.cs.v4.f32 {%[r], %[x], %[y], %[z]}, [%[a]];"
+        : [r] "=f" (r),
+          [x] "=f" (x),
+          [y] "=f" (y),
+          [z] "=f" (z),
+        : [a] "l" (@intFromPtr(ptr + off)),
+    );
+    return .{ .r = r, .x = x, .y = y, .z = z };
 }
 pub inline fn ldQuat(ptr: [*]addrspace(.global) const f32, off: usize) Quat {
     var r: f32 = undefined;
