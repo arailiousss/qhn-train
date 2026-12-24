@@ -1,5 +1,5 @@
 //! Pure-Zig Blackwell NVPTX (`sm_120a` / `sm_100a`) hardware intrinsics,
-//! `MXFP8` (`E4M3` + `UE8M0`) packing, `BF16` Tensor-Core MMA, and quaternion primitives.
+//! `MXFP8` (`E4M3` + `UE8M0`) packing, and `BF16` Tensor-Core MMA primitives.
 
 pub const Quat = struct { r: f32, x: f32, y: f32, z: f32 };
 extern fn @"llvm.nvvm.barrier0"() void;
@@ -44,12 +44,6 @@ pub inline fn smemPtrU32(ptr: anytype) u32 {
 pub inline fn fmaF32(a: f32, b: f32, c: f32) f32 {
     return @mulAdd(f32, a, b, c);
 }
-pub inline fn rcpExactF32(x: f32) f32 {
-    return asm ("rcp.rn.f32 %[r], %[x];"
-        : [r] "=f" (-> f32),
-        : [x] "f" (x),
-    );
-}
 pub inline fn shflXorF32(val: f32, mask: u32) f32 {
     return asm volatile ("shfl.sync.bfly.b32 %[r], %[v], %[m], 31, 0xffffffff;"
         : [r] "=f" (-> f32),
@@ -91,13 +85,6 @@ pub inline fn unpackF16x2(v: u32) [2]f32 {
 }
 pub inline fn unpackBf16x2(v: u32) [2]f32 {
     return .{ @bitCast(v << 16), @bitCast(v & 0xffff0000) };
-}
-pub inline fn packBf16x2(lo: f32, hi: f32) u32 {
-    return asm ("cvt.rn.bf16x2.f32 %[r], %[hi], %[lo];"
-        : [r] "=r" (-> u32),
-        : [hi] "f" (hi),
-          [lo] "f" (lo),
-    );
 }
 pub inline fn packE4m3x2(lo: f32, hi: f32) u16 {
     return asm ("cvt.rn.satfinite.e4m3x2.f32 %[r], %[hi], %[lo];"
@@ -163,45 +150,6 @@ pub inline fn stSharedU16(a: u32, v: u16) void {
           [v] "h" (v),
     );
 }
-pub inline fn ldSharedU32(base: u32, idx: u32) u32 {
-    return asm volatile ("ld.shared.u32 %[r], [%[a]];"
-        : [r] "=r" (-> u32),
-        : [a] "r" (base + (idx << 2)),
-    );
-}
-pub inline fn stSharedU32(base: u32, idx: u32, v: u32) void {
-    asm volatile ("st.shared.u32 [%[a]], %[v];"
-        :
-        : [a] "r" (base + (idx << 2)),
-          [v] "r" (v),
-    );
-}
-pub inline fn ldSharedU32Byte(a: u32) u32 {
-    return asm volatile ("ld.shared.u32 %[r], [%[a]];"
-        : [r] "=r" (-> u32),
-        : [a] "r" (a),
-    );
-}
-pub inline fn stSharedU32Byte(a: u32, v: u32) void {
-    asm volatile ("st.shared.u32 [%[a]], %[v];"
-        :
-        : [a] "r" (a),
-          [v] "r" (v),
-    );
-}
-pub inline fn ldSharedF32(base: u32, idx: u32) f32 {
-    return asm volatile ("ld.shared.f32 %[r], [%[a]];"
-        : [r] "=f" (-> f32),
-        : [a] "r" (base + (idx << 2)),
-    );
-}
-pub inline fn stSharedF32(base: u32, idx: u32, v: f32) void {
-    asm volatile ("st.shared.f32 [%[a]], %[v];"
-        :
-        : [a] "r" (base + (idx << 2)),
-          [v] "f" (v),
-    );
-}
 pub inline fn ldSharedV4U32(a: u32) [4]u32 {
     var r0: u32 = undefined;
     var r1: u32 = undefined;
@@ -215,16 +163,6 @@ pub inline fn ldSharedV4U32(a: u32) [4]u32 {
         : [a] "r" (a),
     );
     return .{ r0, r1, r2, r3 };
-}
-pub inline fn stSharedV4U32(a: u32, v: [4]u32) void {
-    asm volatile ("st.shared.v4.u32 [%[a]], {%[v0], %[v1], %[v2], %[v3]};"
-        :
-        : [a] "r" (a),
-          [v0] "r" (v[0]),
-          [v1] "r" (v[1]),
-          [v2] "r" (v[2]),
-          [v3] "r" (v[3]),
-    );
 }
 
 // --- Global memory loads, stores, atomics & cp.async ---
@@ -251,20 +189,6 @@ pub inline fn ldGlobalV2U32(a: u64) [2]u32 {
         : [a] "l" (a),
     );
     return .{ r0, r1 };
-}
-pub inline fn ldGlobalV4U32(a: u64) [4]u32 {
-    var r0: u32 = undefined;
-    var r1: u32 = undefined;
-    var r2: u32 = undefined;
-    var r3: u32 = undefined;
-    asm volatile ("ld.global.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[a]];"
-        : [r0] "=r" (r0),
-          [r1] "=r" (r1),
-          [r2] "=r" (r2),
-          [r3] "=r" (r3),
-        : [a] "l" (a),
-    );
-    return .{ r0, r1, r2, r3 };
 }
 pub inline fn stGlobalV4U32(a: u64, v: [4]u32) void {
     asm volatile ("st.global.v4.u32 [%[a]], {%[v0], %[v1], %[v2], %[v3]};"
@@ -309,7 +233,7 @@ pub inline fn cpAsyncWait(comptime n: comptime_int) void {
         });
 }
 
-// --- Tensor-Core MMA & Quaternion Cayley helpers ---
+// --- Tensor-Core MMA helpers ---
 pub inline fn ldMatrixX4Trans(smem_addr: u32) [4]u32 {
     var r0: u32 = undefined;
     var r1: u32 = undefined;
@@ -347,23 +271,6 @@ pub inline fn mmaM16N8K16Bf16(d: *[4]f32, a: [4]u32, b0: u32, b1: u32) void {
     );
     d.* = .{ d0, d1, d2, d3 };
 }
-pub inline fn tileMma32x64Bf16(delta: *[4][4]f32, smA: u32, smB: u32, wm: u32, wn: u32, lane: u32) void {
-    const a_k_l: u32 = ((lane >> 4) << 3) | (lane & 7);
-    const a_c_l: u32 = (lane >> 3) & 1;
-    const b_k_l: u32 = lane & 15;
-    const b_c_l: u32 = lane >> 4;
-    inline for (0..2) |ks| {
-        const k_off: u32 = @as(u32, @intCast(ks)) * 16;
-        const ak = k_off + a_k_l;
-        const af = ldMatrixX4Trans(smA + ak * 64 + (((wm >> 3) + a_c_l) ^ ((ak >> 1) & 3)) * 16);
-        const bk = k_off + b_k_l;
-        inline for (0..2) |np| {
-            const bf = ldMatrixX4Trans(smB + bk * 128 + (((wn >> 3) + @as(u32, @intCast(np)) * 2 + b_c_l) ^ (bk & 7)) * 16);
-            mmaM16N8K16Bf16(&delta[np * 2], af, bf[0], bf[1]);
-            mmaM16N8K16Bf16(&delta[np * 2 + 1], af, bf[2], bf[3]);
-        }
-    }
-}
 pub inline fn tileMma64x128Bf16(delta: *[4][4]f32, smA: u32, smB: u32, wm: u32, wn: u32, lane: u32) void {
     const a_k_l: u32 = ((lane >> 4) << 3) | (lane & 7);
     const a_c_l: u32 = (lane >> 3) & 1;
@@ -380,27 +287,4 @@ pub inline fn tileMma64x128Bf16(delta: *[4][4]f32, smA: u32, smB: u32, wm: u32, 
             mmaM16N8K16Bf16(&delta[np * 2 + 1], af, bf[2], bf[3]);
         }
     }
-}
-pub inline fn qMul(a: Quat, b: Quat) Quat {
-    return .{
-        .r = fmaF32(a.r, b.r, fmaF32(-a.x, b.x, fmaF32(-a.y, b.y, -(a.z * b.z)))),
-        .x = fmaF32(a.r, b.x, fmaF32(a.x, b.r, fmaF32(a.y, b.z, -(a.z * b.y)))),
-        .y = fmaF32(a.r, b.y, fmaF32(-a.x, b.z, fmaF32(a.y, b.r, a.z * b.x))),
-        .z = fmaF32(a.r, b.z, fmaF32(a.x, b.y, fmaF32(-a.y, b.x, a.z * b.r))),
-    };
-}
-pub inline fn quatCayleyMu(g: f32, wx: f32, wy: f32, wz: f32) struct { mu: Quat, gamma: Quat } {
-    const r = g * g;
-    const p = 1.0 + r;
-    const w2 = fmaF32(wx, wx, fmaF32(wy, wy, wz * wz));
-    const inv = rcpExactF32(fmaF32(p, p, w2));
-    const opm_r = 2.0 * p * inv;
-    const neg_2inv = -2.0 * inv;
-    const mx = wx * neg_2inv;
-    const my = wy * neg_2inv;
-    const mz = wz * neg_2inv;
-    return .{
-        .mu = .{ .r = opm_r - 1.0, .x = mx, .y = my, .z = mz },
-        .gamma = .{ .r = r * opm_r, .x = r * mx, .y = r * my, .z = r * mz },
-    };
 }

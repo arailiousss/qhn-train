@@ -152,12 +152,11 @@ pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
             const r = mx.?;
             try dumpDevRegion(io, file, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
             try dumpDevRegion(io, file, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D, stage);
-            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d_sf, lay.n2d() * qhn.ckpt.H_2D * b_u * lay.mHead() * (lay.D >> 3), stage);
+            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16), stage);
         }
     } else if (rtrl_mode == 1) {
         const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
-        const z2_bytes = lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16);
+        const z2_bytes = lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16);
         try dumpDevRegion(io, file, eng, mod.d_rtrl_z1d, z1_bytes, stage);
         try dumpDevRegion(io, file, eng, mod.d_rtrl_z2d, z2_bytes, stage);
     }
@@ -216,12 +215,11 @@ pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
             const r = mx.?;
             try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
             try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D, stage);
-            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d_sf, lay.n2d() * qhn.ckpt.H_2D * b_u * lay.mHead() * (lay.D >> 3), stage);
+            try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16), stage);
         }
     } else if (expect_rtrl == 1) {
         const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
-        const z2_bytes = lay.n2d() * qhn.ckpt.H_2D * b_u * 4 * lay.mHead() * lay.D * @sizeOf(u16);
+        const z2_bytes = lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16);
         try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z1d, z1_bytes, stage);
         try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z2d, z2_bytes, stage);
     }
