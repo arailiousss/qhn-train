@@ -68,40 +68,25 @@ pub const ShardWriter = struct {
         self.seen.deinit(self.gpa);
     }
 
-    pub fn flush(self: *ShardWriter) !void {
-        if (self.bin_pos > 0) {
-            try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
-            self.bin_pos = 0;
+    fn writeBuf(io: std.Io, f: std.Io.File, buf: []u8, pos: *usize, data: []const u8) !void {
+        if (pos.* + data.len > buf.len and pos.* > 0) {
+            try f.writeStreamingAll(io, buf[0..pos.*]);
+            pos.* = 0;
         }
-        if (self.idx_pos > 0) {
-            try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
-            self.idx_pos = 0;
-        }
+        if (data.len >= buf.len) return f.writeStreamingAll(io, data);
+        @memcpy(buf[pos.*..][0..data.len], data);
+        pos.* += data.len;
     }
 
-    fn writeBinBytes(self: *ShardWriter, data: []const u8) !void {
-        if (data.len >= self.bin_buf.len) {
-            if (self.bin_pos > 0) {
-                try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
-                self.bin_pos = 0;
-            }
-            return self.bin_file.writeStreamingAll(self.io, data);
-        }
-        if (self.bin_pos + data.len > self.bin_buf.len) {
-            try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
-            self.bin_pos = 0;
-        }
-        @memcpy(self.bin_buf[self.bin_pos..][0..data.len], data);
-        self.bin_pos += data.len;
+    pub fn flush(self: *ShardWriter) !void {
+        if (self.bin_pos > 0) try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
+        if (self.idx_pos > 0) try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
+        self.bin_pos = 0;
+        self.idx_pos = 0;
     }
 
     fn writeIdxBytes(self: *ShardWriter, data: []const u8) !void {
-        if (self.idx_pos + data.len > self.idx_buf.len) {
-            try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
-            self.idx_pos = 0;
-        }
-        @memcpy(self.idx_buf[self.idx_pos..][0..data.len], data);
-        self.idx_pos += data.len;
+        try writeBuf(self.io, self.idx_file, self.idx_buf, &self.idx_pos, data);
     }
 
     fn writeIdxU64(self: *ShardWriter, v: u64) !void {
@@ -121,18 +106,15 @@ pub const ShardWriter = struct {
             self.stats.docs_skipped_utf8 += 1;
             return;
         }
-        if (self.opts.dedup) {
-            const gop = try self.seen.getOrPut(self.gpa, std.hash.Wyhash.hash(0x9e3779b97f4a7c15, doc));
-            if (gop.found_existing) {
-                self.stats.docs_skipped_dup += 1;
-                return;
-            }
+        if (self.opts.dedup and (try self.seen.getOrPut(self.gpa, std.hash.Wyhash.hash(0x9e3779b97f4a7c15, doc))).found_existing) {
+            self.stats.docs_skipped_dup += 1;
+            return;
         }
         if (self.opts.max_bytes > 0 and self.stats.bytes_written + doc.len > self.opts.max_bytes) {
             self.reached_limit = true;
             return;
         }
-        try self.writeBinBytes(doc);
+        try writeBuf(self.io, self.bin_file, self.bin_buf, &self.bin_pos, doc);
         self.stats.bytes_written += doc.len;
         self.stats.docs_written += 1;
         try self.writeIdxU64(self.stats.bytes_written);
@@ -373,42 +355,30 @@ fn decodeRleBitPacked(gpa: std.mem.Allocator, data: []const u8, bit_width: u6, c
         @memset(out, 0);
         return out;
     }
-    var pos: usize = 0;
+    var r = CompactReader{ .data = data };
     var di: usize = 0;
     const bw: usize = bit_width;
     const mask: u64 = (@as(u64, 1) << bit_width) - 1;
-    while (di < count and pos < data.len) {
-        var hdr: u64 = 0;
-        var sh: u6 = 0;
-        while (pos < data.len) {
-            const b = data[pos];
-            pos += 1;
-            hdr |= @as(u64, b & 0x7f) << sh;
-            if ((b & 0x80) == 0) break;
-            sh += 7;
-        }
+    while (di < count and r.pos < data.len) {
+        const hdr = try r.readVarU64();
         if ((hdr & 1) == 0) {
             const nbytes = (bw + 7) / 8;
-            if (pos + nbytes > data.len) return error.InvalidParquetRle;
+            if (r.pos + nbytes > data.len) return error.InvalidParquetRle;
             var val: u32 = 0;
-            for (0..nbytes) |k| val |= @as(u32, data[pos + k]) << @intCast(8 * k);
-            pos += nbytes;
+            for (0..nbytes) |k| val |= @as(u32, data[r.pos + k]) << @intCast(8 * k);
+            r.pos += nbytes;
             const take = @min(@as(usize, @intCast(hdr >> 1)), count - di);
             @memset(out[di..][0..take], val);
             di += take;
         } else {
             const n_groups: usize = @intCast(hdr >> 1);
             const nbytes = n_groups * bw;
-            if (pos + nbytes > data.len) return error.InvalidParquetRle;
-            var bp: usize = 0;
-            for (0..n_groups * 8) |_| {
-                if (di < count) {
-                    out[di] = @intCast(readBitPacked(data, pos, bp, bw, mask));
-                    di += 1;
-                }
-                bp += bw;
-            }
-            pos += nbytes;
+            if (r.pos + nbytes > data.len) return error.InvalidParquetRle;
+            for (0..n_groups * 8) |gi| if (di < count) {
+                out[di] = @intCast(readBitPacked(data, r.pos, gi * bw, bw, mask));
+                di += 1;
+            };
+            r.pos += nbytes;
         }
     }
     return out;
@@ -617,15 +587,12 @@ pub fn packParquet(sw: *ShardWriter, path: []const u8) !void {
 
                 switch (ph.encoding) {
                     0 => {
-                        var vp: usize = 0;
-                        for (0..n_present) |_| {
-                            if (vp + 4 > val_slice.len) return error.InvalidParquetPage;
-                            const slen = std.mem.readInt(u32, val_slice[vp..][0..4], .little);
-                            vp += 4;
-                            if (vp + slen > val_slice.len) return error.InvalidParquetPage;
-                            try sw.pushDoc(val_slice[vp..][0..slen]);
+                        var tmp_vals: std.ArrayListUnmanaged([]const u8) = .empty;
+                        defer tmp_vals.deinit(sw.gpa);
+                        try readPlainByteArrays(val_slice, n_present, &tmp_vals, sw.gpa);
+                        for (tmp_vals.items) |doc| {
+                            try sw.pushDoc(doc);
                             if (sw.reached_limit) break;
-                            vp += slen;
                         }
                     },
                     2, 8 => if (val_slice.len > 0) {
@@ -725,32 +692,21 @@ pub fn packFile(sw: *ShardWriter, path: []const u8) !void {
         const wbuf = try sw.gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
         defer sw.gpa.free(wbuf);
         var zdec: std.compress.zstd.Decompress = .init(&fr.interface, wbuf, .{});
-        try packJsonlReader(sw, &zdec.reader);
+        return packJsonlReader(sw, &zdec.reader);
     } else if (is_gz) {
         const wbuf = try sw.gpa.alloc(u8, std.compress.flate.max_window_len);
         defer sw.gpa.free(wbuf);
         var gdec: std.compress.flate.Decompress = .init(&fr.interface, .gzip, wbuf);
-        try packJsonlReader(sw, &gdec.reader);
-    } else if (is_jsonl) {
-        try packJsonlReader(sw, &fr.interface);
+        return packJsonlReader(sw, &gdec.reader);
+    } else if (is_jsonl) return packJsonlReader(sw, &fr.interface);
+    const all = try sw.gpa.alloc(u8, @intCast((try f.stat(sw.io)).size));
+    defer sw.gpa.free(all);
+    _ = try f.readPositionalAll(sw.io, all, 0);
+    if (sw.opts.chunk_text_bytes > 0) {
+        var pos: usize = 0;
+        while (pos < all.len and !sw.reached_limit) : (pos += sw.opts.chunk_text_bytes) try sw.pushDoc(all[pos..@min(all.len, pos + sw.opts.chunk_text_bytes)]);
     } else {
-        const fsz: usize = @intCast((try f.stat(sw.io)).size);
-        const all = try sw.gpa.alloc(u8, fsz);
-        defer sw.gpa.free(all);
-        _ = try f.readPositionalAll(sw.io, all, 0);
-        if (sw.opts.chunk_text_bytes > 0) {
-            var pos: usize = 0;
-            while (pos < all.len and !sw.reached_limit) {
-                const end = @min(all.len, pos + sw.opts.chunk_text_bytes);
-                try sw.pushDoc(all[pos..end]);
-                pos = end;
-            }
-        } else {
-            var it = std.mem.splitSequence(u8, all, "\n\n");
-            while (it.next()) |chunk| {
-                try sw.pushDoc(chunk);
-                if (sw.reached_limit) break;
-            }
-        }
+        var it = std.mem.splitSequence(u8, all, "\n\n");
+        while (it.next()) |chunk| if (!sw.reached_limit) try sw.pushDoc(chunk);
     }
 }

@@ -264,29 +264,15 @@ pub const CorpusBlender = struct {
                 lane_resets[bi] = self.reset_on_doc;
             }
 
+            var valid: usize = KC;
             if (self.reset_on_doc) {
                 const dom_i: u32 = lc.domain_idx % @as(u32, @intCast(self.domains.len));
                 const span = try self.domains[dom_i].docSpan(self.io, lc.doc_idx);
                 const avail: usize = @intCast(@min(@as(u64, KC), span.len - 1 - lc.byte_off));
                 const got = try self.readCached(bi, dom_i, span.start + lc.byte_off, self.scratch[0 .. avail + 1]);
-                const valid = if (got > 1) got - 1 else 0;
-                for (0..K) |ki| {
-                    const dst = ki * tile_T + bi * C;
-                    for (0..C) |ci| {
-                        const p = ki * C + ci;
-                        if (p < valid) {
-                            seq[dst + ci] = self.scratch[p];
-                            tgt[dst + ci] = self.scratch[p + 1];
-                        } else {
-                            seq[dst + ci] = 0;
-                            tgt[dst + ci] = -1;
-                        }
-                    }
-                }
+                valid = if (got > 1) got - 1 else 0;
                 lc.byte_off += valid;
-                active_bytes += valid;
             } else {
-                // Continuous packed stream (`\n` separator between documents, 100% tile utilization).
                 var filled: usize = 0;
                 while (filled < KC + 1) {
                     if (lc.byte_off >= lc.doc_len) {
@@ -297,8 +283,7 @@ pub const CorpusBlender = struct {
                     }
                     const dom_i: u32 = lc.domain_idx % @as(u32, @intCast(self.domains.len));
                     const span = try self.domains[dom_i].docSpan(self.io, lc.doc_idx);
-                    const need = (KC + 1) - filled;
-                    const take: usize = @intCast(@min(@as(u64, need), span.len - lc.byte_off));
+                    const take: usize = @intCast(@min(@as(u64, (KC + 1) - filled), span.len - lc.byte_off));
                     const got = try self.readCached(bi, dom_i, span.start + lc.byte_off, self.scratch[filled..][0..take]);
                     if (got == 0) {
                         lc.byte_off = lc.doc_len;
@@ -307,18 +292,17 @@ pub const CorpusBlender = struct {
                     filled += got;
                     lc.byte_off += got;
                 }
-                for (0..K) |ki| {
-                    const dst = ki * tile_T + bi * C;
-                    for (0..C) |ci| {
-                        const p = ki * C + ci;
-                        seq[dst + ci] = self.scratch[p];
-                        tgt[dst + ci] = self.scratch[p + 1];
-                    }
-                }
-                // Back up 1 byte so the final `tgt` becomes next step's first `seq`.
                 if (lc.byte_off > 0) lc.byte_off -= 1;
-                active_bytes += KC;
             }
+            for (0..K) |ki| {
+                const dst = ki * tile_T + bi * C;
+                for (0..C) |ci| {
+                    const p = ki * C + ci;
+                    seq[dst + ci] = if (p < valid) self.scratch[p] else 0;
+                    tgt[dst + ci] = if (p < valid) self.scratch[p + 1] else -1;
+                }
+            }
+            active_bytes += valid;
         }
         return active_bytes;
     }

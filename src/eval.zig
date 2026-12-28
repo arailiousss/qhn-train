@@ -1,52 +1,221 @@
-//! Multi-domain validation & checkpoint weight merging (`src/eval.zig`).
+//! Multi-domain validation, checkpoint merging, & zero-overhead live telemetry probes (`src/eval.zig`).
 
 const std = @import("std");
 const qhn = @import("qhn");
 const corpus = @import("corpus.zig");
 
-pub const EvalResult = struct {
-    name: []const u8,
-    bytes: usize,
-    bpb: f64,
+pub const EvalResult = struct { name: []const u8, bytes: usize, bpb: f64 };
+
+pub const LiveProbe = struct {
+    gnorm: [2]f32 = .{ 0, 0 }, // dense, engram
+    eng_uniq: usize = 0,
+    eng_fill: f32 = 0,
+    eng_v_rms: f32 = 0,
+    fir_c: [4]f32 = .{ 1, 0, 0, 0 },
+    fir_im: f32 = 0,
+    hc: [3]f32 = .{ 0, 0, 2 }, // so4_deg, hpost, hpre_ent
+    bg: [3]f32 = .{ 0, 0, 1 }, // mu_1d, q1d_im, al_2d
+    bout_std: f32 = 0,
+    eh: [3]f32 = .{ 1, 0, 0 }, // cos, e_rms, wh_rms
+    st: [3]f32 = .{ 0, 0, 0 }, // st1d_rms, st1d_im, st2d_rms
+    pct: [4]f32 = .{ 0, 0, 0, 0 }, // p50, p90, p99, max
+    tile_gain: f32 = 0,
 };
 
-fn readPrefix(gpa: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) ![]u8 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const fsz: usize = @intCast((try file.stat(io)).size);
-    const n = if (max_bytes > 0) @min(fsz, max_bytes) else fsz;
-    const buf = try gpa.alloc(u8, n);
-    errdefer gpa.free(buf);
-    _ = try file.readPositionalAll(io, buf, 0);
-    return buf;
-}
-
-pub fn evalDomainsCpu(gpa: std.mem.Allocator, io: std.Io, model: *const qhn.cpu.CpuModel, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
+fn evalDomainsImpl(gpa: std.mem.Allocator, io: std.Io, ctx: anytype, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
     std.debug.assert(out_results.len == specs.len);
     var sum_bpb: f64 = 0.0;
-    var logits: [256]f32 = undefined;
     for (specs, 0..) |sp, i| {
-        const data = try readPrefix(gpa, io, sp.bin_path, max_bytes);
+        const file = try std.Io.Dir.cwd().openFile(io, sp.bin_path, .{});
+        defer file.close(io);
+        const fsz: usize = @intCast((try file.stat(io)).size);
+        const data = try gpa.alloc(u8, if (max_bytes > 0) @min(fsz, max_bytes) else fsz);
         defer gpa.free(data);
-        const bpb = try model.evalBytesBpb(gpa, data, &logits);
+        _ = try file.readPositionalAll(io, data, 0);
+        const bpb = try ctx.evalOne(gpa, data);
         out_results[i] = .{ .name = sp.name, .bytes = data.len, .bpb = bpb };
         sum_bpb += bpb;
     }
     return if (specs.len > 0) sum_bpb / @as(f64, @floatFromInt(specs.len)) else 0.0;
+}
+
+pub fn evalDomainsCpu(gpa: std.mem.Allocator, io: std.Io, model: *const qhn.cpu.CpuModel, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
+    const Ctx = struct {
+        m: *const qhn.cpu.CpuModel,
+        fn evalOne(self: @This(), a: std.mem.Allocator, d: []const u8) !f64 {
+            var logits: [256]f32 = undefined;
+            return self.m.evalBytesBpb(a, d, &logits);
+        }
+    };
+    return evalDomainsImpl(gpa, io, Ctx{ .m = model }, specs, max_bytes, out_results);
 }
 
 pub fn evalDomainsGpu(gpa: std.mem.Allocator, io: std.Io, eng: *qhn.gpu.GpuEngine, mod: *qhn.gpu.GpuModel, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
-    std.debug.assert(out_results.len == specs.len);
-    var sum_bpb: f64 = 0.0;
-    for (specs, 0..) |sp, i| {
-        const data = try readPrefix(gpa, io, sp.bin_path, max_bytes);
-        defer gpa.free(data);
-        const bpb = mod.evalBytesBpb(eng, data);
-        out_results[i] = .{ .name = sp.name, .bytes = data.len, .bpb = bpb };
-        sum_bpb += bpb;
+    const Ctx = struct {
+        e: *qhn.gpu.GpuEngine,
+        m: *qhn.gpu.GpuModel,
+        fn evalOne(self: @This(), _: std.mem.Allocator, d: []const u8) !f64 {
+            return self.m.evalBytesBpb(self.e, d);
+        }
+    };
+    return evalDomainsImpl(gpa, io, Ctx{ .e = eng, .m = mod }, specs, max_bytes, out_results);
+}
+
+pub fn probeScratchFloats(lay: qhn.ckpt.Layout, T: usize) usize {
+    return @max(512 * lay.D, @max(lay.n_dense - lay.n_decay, @max(T, lay.mHead() * lay.dHead())));
+}
+
+fn dlF32(eng: *const qhn.gpu.GpuEngine, d_src: qhn.cuda.CUdeviceptr, dst: []f32, comptime lbl: []const u8) void {
+    qhn.cuda.checkCu(qhn.cuda.cuMemcpyDtoHAsync_v2(dst.ptr, d_src, dst.len * 4, eng.stream), lbl);
+    eng.sync();
+}
+
+/// Piggybacks on `want_log`'s already-synced GPU state (`< 2 ms` once per `--log-every`, `0` kernels, `0` allocs).
+pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, opt: *const qhn.optim.MuonOptimizer, d_bst: qhn.cuda.CUdeviceptr, B: u32, C: u32, K: u32, grad_norm: f32, scratch: []f32) LiveProbe {
+    var p = LiveProbe{};
+    if (!qhn.build_options.enable_cuda) return p;
+    const lay = mod.lay;
+    const D = lay.D;
+    const qd = D >> 2;
+    const T: usize = @as(usize, B) * @as(usize, C) * @as(usize, K);
+
+    const telem: *const [8]f32 = @ptrCast(@alignCast(opt.pinned_telem_raw.?));
+    p.gnorm = .{ telem[1], @floatCast(@sqrt(@max(@as(f64, 0), @as(f64, grad_norm) * grad_norm - @as(f64, telem[1]) * telem[1]))) };
+
+    if (lay.nSparse2d() > 0) {
+        p.eng_uniq = mod.engram.n_uniq;
+        var filled: usize = 0;
+        for (mod.engram.vs_f32) |v| filled += @intFromBool(v > 0.0);
+        p.eng_fill = @floatCast(@as(f64, @floatFromInt(filled)) / @as(f64, @floatFromInt(@max(mod.engram.vs_f32.len, 1))));
+        const n_u = @min(mod.engram.n_uniq, 2048);
+        if (n_u > 0 and mod.engram.scratch_u32.len >= mod.engram.tok_cap * 4 + n_u) {
+            const ur = mod.engram.scratch_u32[mod.engram.tok_cap * 4 ..][0..n_u];
+            const re = 2 * lay.d_s;
+            var vsq: f64 = 0;
+            for (0..lay.nSparse2d()) |si| {
+                const blk = mod.engram.ms_f32[si * lay.s_rows * re ..];
+                for (ur) |row| for (blk[@as(usize, row) * re + lay.d_s ..][0..lay.d_s]) |v| {
+                    vsq += @as(f64, v) * v;
+                };
+            }
+            p.eng_v_rms = @floatCast(@sqrt(vsq / @as(f64, @floatFromInt(lay.nSparse2d() * n_u * lay.d_s))));
+        }
     }
-    return if (specs.len > 0) sum_bpb / @as(f64, @floatFromInt(specs.len)) else 0.0;
+
+    const n_eh = 256 * D;
+    dlF32(eng, mod.d_W_f32, scratch[0 .. 2 * n_eh], "pr_eh");
+    var eh: [3]f64 = .{ 0, 0, 0 };
+    for (scratch[0..n_eh], scratch[n_eh .. 2 * n_eh]) |a, b| {
+        eh[0] += @as(f64, a) * b;
+        eh[1] += @as(f64, a) * a;
+        eh[2] += @as(f64, b) * b;
+    }
+    p.eh = .{ @floatCast(eh[0] / (@sqrt(eh[1] * eh[2]) + 1.0e-12)), @floatCast(@sqrt(eh[1] / @as(f64, @floatFromInt(n_eh)))), @floatCast(@sqrt(eh[2] / @as(f64, @floatFromInt(n_eh)))) };
+
+    const n_tail = lay.n_dense - lay.n_decay;
+    dlF32(eng, mod.d_W_f32 + lay.n_decay * 4, scratch[0..n_tail], "pr_tail");
+    const tail = scratch[0..n_tail];
+    var bg_acc: [5]f64 = .{ 0, 0, 0, 0, 0 }; // mu, qim, n1, al, n2
+    var fir_sq: [5]f64 = .{ 0, 0, 0, 0, 0 }; // c0..c3, im
+    for (0..lay.L) |l| {
+        const bg = tail[lay.offBG(l) - lay.n_decay ..][0..D];
+        if (lay.is1d(l)) {
+            for (0..qd) |k| {
+                const gt = qhn.quat.cayley(bg[k], bg[qd + k], bg[2 * qd + k], bg[3 * qd + k]).mu;
+                const nm = @sqrt(@as(f64, gt.normSq()));
+                bg_acc[0] += nm;
+                bg_acc[1] += @sqrt(@as(f64, gt.x * gt.x + gt.y * gt.y + gt.z * gt.z)) / (nm + 1.0e-12);
+                bg_acc[2] += 1;
+            }
+        } else for (bg[lay.nHeads() .. lay.nHeads() + lay.nHeads() * lay.mHead()]) |dv| {
+            bg_acc[3] += 1.0 / (1.0 + @as(f64, dv) * dv);
+            bg_acc[4] += 1;
+        }
+        const wf = tail[lay.offWFir(l) - lay.n_decay ..][0 .. 4 * D];
+        for (0..4) |tau| for (0..qd) |k| {
+            const q = wf[tau * D + 4 * k ..][0..4];
+            const im: f64 = @as(f64, q[1]) * q[1] + @as(f64, q[2]) * q[2] + @as(f64, q[3]) * q[3];
+            fir_sq[tau] += @as(f64, q[0]) * q[0] + im;
+            fir_sq[4] += im;
+        };
+    }
+    p.bg = .{ @floatCast(bg_acc[0] / @max(bg_acc[2], 1)), @floatCast(bg_acc[1] / @max(bg_acc[2], 1)), @floatCast(bg_acc[3] / @max(bg_acc[4], 1)) };
+    for (0..4) |tau| p.fir_c[tau] = @floatCast(@sqrt(fir_sq[tau] / @as(f64, @floatFromInt(lay.L * qd))));
+    p.fir_im = @floatCast(@sqrt(fir_sq[4] / (fir_sq[0] + fir_sq[1] + fir_sq[2] + fir_sq[3] + 1.0e-12)));
+
+    var hc: [3]f64 = .{ 0, 0, 0 }; // deg, hpost, ent
+    for (0..2 * lay.L) |k| {
+        const bh = tail[lay.offBHc(k) - lay.n_decay ..][0..14];
+        var pre: [4]f64 = undefined;
+        var sp: [2]f64 = .{ 0, 0 };
+        for (0..4) |s| {
+            pre[s] = 0.5 * qhn.quat.sigAlg(bh[s]);
+            sp[0] += pre[s];
+            const po: f64 = 2.0 * qhn.quat.sigAlg(bh[4 + s]);
+            sp[1] += po * po;
+        }
+        hc[1] += @sqrt(sp[1]);
+        for (pre) |v| {
+            const pr = v / (sp[0] + 1.0e-12);
+            if (pr > 1.0e-12) hc[2] -= pr * @log2(pr);
+        }
+        const pu = std.math.clamp(@as(f64, qhn.quat.unitQuat1(bh[8], bh[9], bh[10]).q.r), -1, 1);
+        const qu = std.math.clamp(@as(f64, qhn.quat.unitQuat1(bh[11], bh[12], bh[13]).q.r), -1, 1);
+        hc[0] += (std.math.acos(pu) + std.math.acos(qu)) * (180.0 / std.math.pi);
+    }
+    const n_sub: f64 = @floatFromInt(2 * lay.L);
+    p.hc = .{ @floatCast(hc[0] / n_sub), @floatCast(hc[1] / n_sub), @floatCast(hc[2] / n_sub) };
+
+    const bo = tail[lay.offBOut() - lay.n_decay ..][0..256];
+    var bstat: [2]f64 = .{ 0, 0 };
+    for (bo) |v| {
+        bstat[0] += v;
+        bstat[1] += @as(f64, v) * v;
+    }
+    p.bout_std = @floatCast(@sqrt(@max(@as(f64, 0), bstat[1] / 256.0 - (bstat[0] / 256.0) * (bstat[0] / 256.0))));
+
+    var st: [3]f64 = .{ 0, 0, 0 };
+    const mhdh = lay.mHead() * lay.dHead();
+    for (0..lay.L) |l| {
+        const base = lay.offState(l) * @as(usize, B);
+        if (lay.is1d(l)) {
+            dlF32(eng, d_bst + base * 4, scratch[0..D], "pr_s1");
+            for (0..qd) |k| {
+                const q = scratch[4 * k ..][0..4];
+                const im: f64 = @as(f64, q[1]) * q[1] + @as(f64, q[2]) * q[2] + @as(f64, q[3]) * q[3];
+                st[0] += @as(f64, q[0]) * q[0] + im;
+                st[1] += im;
+            }
+        } else for (0..lay.nHeads()) |h| {
+            dlF32(eng, d_bst + (base + h * @as(usize, B) * mhdh) * 4, scratch[0..mhdh], "pr_s2");
+            for (scratch[0..mhdh]) |v| st[2] += @as(f64, v) * v;
+        }
+    }
+    p.st = .{ @floatCast(@sqrt(st[0] / @as(f64, @floatFromInt(lay.n1d() * D)))), @floatCast(@sqrt(st[1] / (st[0] + 1.0e-12))), @floatCast(@sqrt(st[2] / @as(f64, @floatFromInt(lay.n2d() * lay.nHeads() * mhdh)))) };
+
+    if (T > 0) {
+        dlF32(eng, opt.d_step_loss, scratch[0..T], "pr_loss");
+        const ls = scratch[0..T];
+        if (K > 1) {
+            const tt: usize = @as(usize, B) * @as(usize, C);
+            var tg: [4]f64 = .{ 0, 0, 0, 0 };
+            for (ls[0..tt], ls[T - tt .. T]) |a, b| {
+                if (a > 0) {
+                    tg[0] += a;
+                    tg[1] += 1;
+                }
+                if (b > 0) {
+                    tg[2] += b;
+                    tg[3] += 1;
+                }
+            }
+            if (tg[1] > 0 and tg[3] > 0) p.tile_gain = @floatCast((tg[0] / tg[1] - tg[2] / tg[3]) * std.math.log2e);
+        }
+        std.mem.sort(f32, ls, {}, std.sort.asc(f32));
+        p.pct = .{ @floatCast(@as(f64, ls[(T * 50) / 100]) * std.math.log2e), @floatCast(@as(f64, ls[(T * 90) / 100]) * std.math.log2e), @floatCast(@as(f64, ls[(T * 99) / 100]) * std.math.log2e), @floatCast(@as(f64, ls[T - 1]) * std.math.log2e) };
+    }
+    return p;
 }
 
 /// Linearly merges N checkpoints (`sum_i w_i * W_i`, normalized weights) into `dst`.
@@ -55,15 +224,12 @@ pub fn mergeLinear(models: []const qhn.cpu.CpuModel, weights: []const f64, dst: 
     var w_sum: f64 = 0.0;
     for (weights) |w| w_sum += w;
     if (w_sum <= 0.0) return error.InvalidMergeWeights;
-    const n = dst.lay.n_total;
-    for (models) |m| {
-        if (m.lay.D != dst.lay.D or m.lay.L != dst.lay.L or m.lay.M != dst.lay.M) return error.ShapeMismatch;
-    }
+    for (models) |m| if (m.lay.D != dst.lay.D or m.lay.L != dst.lay.L or m.lay.M != dst.lay.M) return error.ShapeMismatch;
     @memset(dst.W, 0.0);
     var max_step: u64 = 0;
     for (models, weights) |m, w| {
         const scale: f64 = w / w_sum;
-        for (0..n) |i| dst.W[i] += @floatCast(@as(f64, m.W[i]) * scale);
+        for (0..dst.lay.n_total) |i| dst.W[i] += @floatCast(@as(f64, m.W[i]) * scale);
         max_step = @max(max_step, m.opt_step);
     }
     dst.opt_step = max_step;
@@ -71,29 +237,17 @@ pub fn mergeLinear(models: []const qhn.cpu.CpuModel, weights: []const f64, dst: 
 
 /// Spherical linear interpolation (`SLERP(a, b, t)`) per parameter tensor for 2 checkpoints.
 pub fn mergeSlerp(a: *const qhn.cpu.CpuModel, b: *const qhn.cpu.CpuModel, t: f64, dst: *qhn.cpu.CpuModel) !void {
-    if (a.lay.D != b.lay.D or a.lay.L != b.lay.L or a.lay.M != b.lay.M) return error.ShapeMismatch;
-    if (dst.lay.D != a.lay.D or dst.lay.L != a.lay.L or dst.lay.M != a.lay.M) return error.ShapeMismatch;
-    const n = dst.lay.n_total;
-    var dot: f64 = 0.0;
-    var na: f64 = 0.0;
-    var nb: f64 = 0.0;
-    for (0..n) |i| {
-        const va: f64 = a.W[i];
-        const vb: f64 = b.W[i];
-        dot += va * vb;
-        na += va * va;
-        nb += vb * vb;
+    if (a.lay.D != b.lay.D or a.lay.L != b.lay.L or a.lay.M != b.lay.M or dst.lay.D != a.lay.D or dst.lay.L != a.lay.L or dst.lay.M != a.lay.M) return error.ShapeMismatch;
+    var s: [3]f64 = .{ 0, 0, 0 };
+    for (a.W, b.W) |va, vb| {
+        s[0] += @as(f64, va) * vb;
+        s[1] += @as(f64, va) * va;
+        s[2] += @as(f64, vb) * vb;
     }
-    const denom = @sqrt(na * nb);
-    const cos_th = if (denom > 1.0e-12) std.math.clamp(dot / denom, -1.0, 1.0) else 1.0;
-    const theta = std.math.acos(cos_th);
-    if (theta < 1.0e-4) {
-        for (0..n) |i| dst.W[i] = @floatCast((1.0 - t) * @as(f64, a.W[i]) + t * @as(f64, b.W[i]));
-    } else {
-        const inv_sin = 1.0 / @sin(theta);
-        const sa = @sin((1.0 - t) * theta) * inv_sin;
-        const sb = @sin(t * theta) * inv_sin;
-        for (0..n) |i| dst.W[i] = @floatCast(sa * @as(f64, a.W[i]) + sb * @as(f64, b.W[i]));
-    }
+    const den = @sqrt(s[1] * s[2]);
+    const theta = std.math.acos(if (den > 1.0e-12) std.math.clamp(s[0] / den, -1.0, 1.0) else 1.0);
+    const sa = if (theta < 1.0e-4) 1.0 - t else @sin((1.0 - t) * theta) / @sin(theta);
+    const sb = if (theta < 1.0e-4) t else @sin(t * theta) / @sin(theta);
+    for (a.W, b.W, dst.W) |va, vb, *vo| vo.* = @floatCast(sa * va + sb * vb);
     dst.opt_step = @max(a.opt_step, b.opt_step);
 }

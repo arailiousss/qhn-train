@@ -21,17 +21,14 @@ fn printUsage() void {
 
 pub fn parseByteSize(s: []const u8) !u64 {
     if (s.len == 0) return error.InvalidSize;
-    const last = s[s.len - 1];
-    const mult: u64 = switch (last) {
+    const mult: u64 = switch (s[s.len - 1]) {
         'K', 'k' => 1024,
         'M', 'm' => 1024 * 1024,
         'G', 'g' => 1024 * 1024 * 1024,
         'T', 't' => 1024 * 1024 * 1024 * 1024,
         else => 1,
     };
-    const num_s = if (mult > 1) s[0 .. s.len - 1] else s;
-    const n = try std.fmt.parseInt(u64, num_s, 10);
-    return n * mult;
+    return (try std.fmt.parseInt(u64, if (mult > 1) s[0 .. s.len - 1] else s, 10)) * mult;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -47,7 +44,6 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help")) {
         printUsage();
-        return;
     } else if (std.mem.eql(u8, cmd, "pack")) {
         const out_prefix = args.next() orelse return error.MissingArgument;
         var inputs: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -66,14 +62,12 @@ pub fn main(init: std.process.Init) !void {
         }
         try sw.flush();
         std.debug.print("[pack] done -> {s}.bin + {s}.idx | docs={d} bytes={d} skipped(short={d}, utf8={d}, dup={d})\n", .{
-            out_prefix,                  out_prefix,                 sw.stats.docs_written,     sw.stats.bytes_written,
-            sw.stats.docs_skipped_short, sw.stats.docs_skipped_utf8, sw.stats.docs_skipped_dup,
+            out_prefix, out_prefix, sw.stats.docs_written, sw.stats.bytes_written, sw.stats.docs_skipped_short, sw.stats.docs_skipped_utf8, sw.stats.docs_skipped_dup,
         });
     } else if (std.mem.eql(u8, cmd, "train")) {
-        const ckpt_path = args.next() orelse return error.MissingArgument;
+        var cfg = qt.loop.TrainConfig{ .ckpt_path = args.next() orelse return error.MissingArgument, .data_spec = "", .out_dir = "" };
         var data_spec: ?[]const u8 = null;
         var out_dir: ?[]const u8 = null;
-        var cfg = qt.loop.TrainConfig{ .ckpt_path = ckpt_path, .data_spec = "", .out_dir = "" };
         while (args.next()) |flag| {
             if (std.mem.eql(u8, flag, "--data")) data_spec = args.next() orelse return error.MissingArgument else if (std.mem.eql(u8, flag, "--val")) cfg.val_spec = args.next() orelse return error.MissingArgument else if (std.mem.eql(u8, flag, "--out-dir")) out_dir = args.next() orelse return error.MissingArgument else if (std.mem.eql(u8, flag, "--steps")) cfg.steps = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--max-bytes")) cfg.max_bytes = try parseByteSize(args.next() orelse return error.MissingArgument) else if (std.mem.eql(u8, flag, "--batch")) cfg.B = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--tile")) cfg.C = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--accum")) cfg.K = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--lr")) cfg.lr = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgument) else if (std.mem.eql(u8, flag, "--wd")) cfg.wd = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgument) else if (std.mem.eql(u8, flag, "--seed")) cfg.seed = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--log-every")) cfg.log_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--save-every")) cfg.save_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--val-every")) cfg.val_every = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--val-bytes")) cfg.val_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument)) else if (std.mem.eql(u8, flag, "--keep-last")) cfg.keep_last = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgument, 10) else if (std.mem.eql(u8, flag, "--precision")) {
                 const p_s = args.next() orelse return error.MissingArgument;
@@ -89,29 +83,17 @@ pub fn main(init: std.process.Init) !void {
         var val_bytes: usize = 131072;
         var force_cpu = !qhn.build_options.enable_cuda;
         while (args.next()) |flag| {
-            if (std.mem.eql(u8, flag, "--val")) {
-                val_spec = args.next() orelse return error.MissingArgument;
-            } else if (std.mem.eql(u8, flag, "--val-bytes")) {
-                val_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument));
-            } else if (std.mem.eql(u8, flag, "--cpu")) {
-                force_cpu = true;
-            } else return error.UnknownFlag;
+            if (std.mem.eql(u8, flag, "--val")) val_spec = args.next() orelse return error.MissingArgument else if (std.mem.eql(u8, flag, "--val-bytes")) val_bytes = @intCast(try parseByteSize(args.next() orelse return error.MissingArgument)) else if (std.mem.eql(u8, flag, "--cpu")) force_cpu = true else return error.UnknownFlag;
         }
         const specs = try qt.corpus.parseDomainSpecs(gpa, val_spec orelse return error.MissingValSpec);
         defer gpa.free(specs);
         const results = try gpa.alloc(qt.eval.EvalResult, specs.len);
         defer gpa.free(results);
-
         var m = try qhn.cpu.CpuModel.loadCkpt(gpa, io, ckpt_path, true);
         defer m.deinit(gpa);
-        const mean = if (force_cpu)
-            try qt.eval.evalDomainsCpu(gpa, io, &m, specs, val_bytes, results)
-        else blk: {
+        const mean = if (force_cpu) try qt.eval.evalDomainsCpu(gpa, io, &m, specs, val_bytes, results) else blk: {
             if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
-            var eng = qhn.gpu.GpuEngine.init(
-                qhn.gpu.estimatePermBytes(m.lay, 1, 2),
-                qhn.gpu.estimateWorkBytes(m.lay, 1, qhn.gpu.C_CHUNK, false),
-            );
+            var eng = qhn.gpu.GpuEngine.init(qhn.gpu.estimatePermBytes(m.lay, 1, 2), qhn.gpu.estimateWorkBytes(m.lay, 1, qhn.gpu.C_CHUNK, false));
             defer eng.deinit();
             var gmod = try qhn.gpu.GpuModel.initFromCpu(gpa, &eng, &m);
             defer gmod.deinit();
@@ -120,20 +102,15 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("eval {s} ({s}) | mean={d:.6} BPB\n", .{ ckpt_path, if (force_cpu) "cpu" else "gpu", mean });
         for (results) |r| std.debug.print("  {s}: {d:.6} BPB ({d} B)\n", .{ r.name, r.bpb, r.bytes });
     } else if (std.mem.eql(u8, cmd, "expand")) {
-        const p_la = args.next() orelse return error.MissingArgument;
-        const p_lb = args.next() orelse return error.MissingArgument;
-        const p_ha = args.next() orelse return error.MissingArgument;
-        const p_hb = args.next() orelse return error.MissingArgument;
+        var ms: [4]qhn.cpu.CpuModel = undefined;
+        var loaded: usize = 0;
+        defer for (ms[0..loaded]) |*m| m.deinit(gpa);
+        for (0..4) |i| {
+            ms[i] = try qhn.cpu.CpuModel.loadCkpt(gpa, io, args.next() orelse return error.MissingArgument, true);
+            loaded += 1;
+        }
         const out_path = args.next() orelse return error.MissingArgument;
-        var la = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_la, true);
-        defer la.deinit(gpa);
-        var lb = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_lb, true);
-        defer lb.deinit(gpa);
-        var ha = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_ha, true);
-        defer ha.deinit(gpa);
-        var hb = try qhn.cpu.CpuModel.loadCkpt(gpa, io, p_hb, true);
-        defer hb.deinit(gpa);
-        var dst = try qhn.expand.expandBlockDiagVH(gpa, &la, &lb, &ha, &hb);
+        var dst = try qhn.expand.expandBlockDiagVH(gpa, &ms[0], &ms[1], &ms[2], &ms[3]);
         defer dst.deinit(gpa);
         try qt.state.atomicSaveWeights(gpa, io, out_path, dst.lay, dst.opt_step, dst.W);
         std.debug.print("expand 4:1 -> {s} ({d}xL{d}xM{d}, {d} params)\n", .{ out_path, dst.lay.D, dst.lay.L, dst.lay.M, dst.lay.n_total });
@@ -144,15 +121,7 @@ pub fn main(init: std.process.Init) !void {
         var w_str: ?[]const u8 = null;
         var slerp_t: ?f64 = null;
         while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--weights")) {
-                w_str = args.next() orelse return error.MissingArgument;
-            } else if (std.mem.eql(u8, arg, "--slerp")) {
-                slerp_t = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingArgument);
-            } else if (std.mem.startsWith(u8, arg, "--")) {
-                return error.UnknownFlag;
-            } else {
-                try paths.append(gpa, arg);
-            }
+            if (std.mem.eql(u8, arg, "--weights")) w_str = args.next() orelse return error.MissingArgument else if (std.mem.eql(u8, arg, "--slerp")) slerp_t = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingArgument) else if (std.mem.startsWith(u8, arg, "--")) return error.UnknownFlag else try paths.append(gpa, arg);
         }
         if (paths.items.len < 2) return error.NeedAtLeastTwoCheckpoints;
         const models = try gpa.alloc(qhn.cpu.CpuModel, paths.items.len);
@@ -202,11 +171,9 @@ pub fn main(init: std.process.Init) !void {
             var magic: [8]u8 = undefined;
             _ = try f.readPositionalAll(io, &magic, 0);
             if (!std.mem.eql(u8, &magic, &qt.pack.IDX_MAGIC) or sz < 16) return error.InvalidIndex;
-            const n_docs = (sz - 8) / 8 - 1;
             var last_b: [8]u8 = undefined;
             _ = try f.readPositionalAll(io, &last_b, sz - 8);
-            const total_b = std.mem.readInt(u64, &last_b, .little);
-            std.debug.print("idx={s} docs={d} total_bytes={d}\n", .{ path, n_docs, total_b });
+            std.debug.print("idx={s} docs={d} total_bytes={d}\n", .{ path, (sz - 8) / 8 - 1, std.mem.readInt(u64, &last_b, .little) });
         } else {
             const hdr = try qhn.ckpt.readHeader(gpa, io, path);
             const lay = try qhn.ckpt.Layout.fromHeader(hdr);

@@ -179,6 +179,8 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
 
     const resets = try gpa.alloc(bool, cfg.B);
     defer gpa.free(resets);
+    const probe_buf = try gpa.alloc(f32, eval.probeScratchFloats(m.lay, T));
+    defer gpa.free(probe_buf);
     const val_res = if (val_specs) |vs| try gpa.alloc(eval.EvalResult, vs.len) else null;
     defer if (val_res) |vr| gpa.free(vr);
 
@@ -206,24 +208,7 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     } else |_| {}
 
     const savePair = struct {
-        fn go(
-            a: std.mem.Allocator,
-            io_h: std.Io,
-            out_dir: []const u8,
-            lat_c: []const u8,
-            lat_q: []const u8,
-            e: *const qhn.gpu.GpuEngine,
-            gm: *const qhn.gpu.GpuModel,
-            cm: *qhn.cpu.CpuModel,
-            o: *const qhn.optim.MuonOptimizer,
-            mxp: ?*const mxfp8.Mxfp8Runner,
-            bst: qhn.cuda.CUdeviceptr,
-            B_u: u32,
-            bl: *const corpus.CorpusBlender,
-            rg: *state.CheckpointRing,
-            tb: u64,
-            bv: f64,
-        ) ![]u8 {
+        fn go(a: std.mem.Allocator, io_h: std.Io, out_dir: []const u8, lat_c: []const u8, lat_q: []const u8, e: *const qhn.gpu.GpuEngine, gm: *const qhn.gpu.GpuModel, cm: *qhn.cpu.CpuModel, o: *const qhn.optim.MuonOptimizer, mxp: ?*const mxfp8.Mxfp8Runner, bst: qhn.cuda.CUdeviceptr, B_u: u32, bl: *const corpus.CorpusBlender, rg: *state.CheckpointRing, tb: u64, bv: f64) ![]u8 {
             e.sync();
             gm.downloadWeights(e, cm.W);
             const step_ckpt = try std.fmt.allocPrint(a, "{s}/step_{d:0>8}.safetensors", .{ out_dir, gm.opt_step });
@@ -287,14 +272,19 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
             t_prev = now;
             bytes_since_log = 0;
 
+            const pr = eval.probeLive(&eng, &mod, &opt, d_bst, cfg.B, cfg.C, cfg.K, tel.grad_norm, probe_buf);
             std.debug.print("step {d} (opt={d}) | bytes={d} | bpb={d:.4} ema={d:.4} gnorm={d:.4} | {d:.1} kB/s | t={d:.1}s\n", .{
                 steps_done, mod.opt_step, total_bytes, tel.step_bpb, tel.ema_bpb, tel.grad_norm, kbps, dt_all,
             });
-            const jline = try std.fmt.allocPrint(gpa, "{{\"event\":\"train\",\"step\":{d},\"opt_step\":{d},\"bytes\":{d},\"bpb\":{d:.6},\"ema_bpb\":{d:.6},\"gnorm\":{d:.6},\"kbps\":{d:.2},\"elapsed_s\":{d:.2}}}\n", .{
-                steps_done, mod.opt_step, total_bytes, tel.step_bpb, tel.ema_bpb, tel.grad_norm, kbps, dt_all,
+            var jb: std.ArrayListUnmanaged(u8) = .empty;
+            defer jb.deinit(gpa);
+            try jb.print(gpa, "{{\"event\":\"train\",\"step\":{d},\"opt_step\":{d},\"bytes\":{d},\"bpb\":{d:.6},\"ema_bpb\":{d:.6},\"gnorm\":{d:.6},\"gnorm_d\":{d:.4},\"gnorm_e\":{d:.4},\"kbps\":{d:.2},\"elapsed_s\":{d:.2},\"eng_uniq\":{d},\"eng_fill\":{d:.5},\"eng_v_rms\":{d:.5},\"fir_c\":[{d:.4},{d:.4},{d:.4},{d:.4}],\"fir_im\":{d:.4}", .{
+                steps_done, mod.opt_step, total_bytes, tel.step_bpb, tel.ema_bpb, tel.grad_norm, pr.gnorm[0], pr.gnorm[1], kbps, dt_all, pr.eng_uniq, pr.eng_fill, pr.eng_v_rms, pr.fir_c[0], pr.fir_c[1], pr.fir_c[2], pr.fir_c[3], pr.fir_im,
             });
-            defer gpa.free(jline);
-            appendMetricsLine(io, metrics_path, jline);
+            try jb.print(gpa, ",\"so4_deg\":{d:.3},\"hpost\":{d:.4},\"hpre_ent\":{d:.4},\"mu_1d\":{d:.4},\"q1d_im\":{d:.4},\"al_2d\":{d:.4},\"bout_std\":{d:.4},\"eh_cos\":{d:.5},\"e_rms\":{d:.4},\"wh_rms\":{d:.4},\"st1d_rms\":{d:.4},\"st1d_im\":{d:.4},\"st2d_rms\":{d:.4},\"bpb_p50\":{d:.4},\"bpb_p90\":{d:.4},\"bpb_p99\":{d:.4},\"bpb_max\":{d:.4},\"tile_gain\":{d:.4}}}\n", .{
+                pr.hc[0], pr.hc[1], pr.hc[2], pr.bg[0], pr.bg[1], pr.bg[2], pr.bout_std, pr.eh[0], pr.eh[1], pr.eh[2], pr.st[0], pr.st[1], pr.st[2], pr.pct[0], pr.pct[1], pr.pct[2], pr.pct[3], pr.tile_gain,
+            });
+            appendMetricsLine(io, metrics_path, jb.items);
         }
 
         if (want_val) {
