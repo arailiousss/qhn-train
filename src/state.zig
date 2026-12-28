@@ -11,7 +11,7 @@ const corpus = @import("corpus.zig");
 const mxfp8 = @import("mxfp8.zig");
 
 pub const QSTATE_MAGIC: [8]u8 = "QHNST001".*;
-pub const QSTATE_VERSION: u32 = 2;
+pub const QSTATE_VERSION: u32 = 3;
 const STAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub const QStateHeader = extern struct {
@@ -65,8 +65,10 @@ pub fn atomicHardLink(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, 
 
 pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode: u32, has_muon: u32) u64 {
     const b_u: u64 = B;
+    const n_s2d: u64 = lay.nSparse2d();
     var sz: u64 = @sizeOf(QStateHeader) + @as(u64, n_lanes) * @sizeOf(corpus.LaneCursor);
     sz += @as(u64, lay.stateFloats()) * b_u * @sizeOf(f32);
+    if (n_s2d > 0) sz += b_u * @sizeOf(u64);
     if (rtrl_mode == 3) {
         sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D);
         sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D >> 5);
@@ -76,9 +78,21 @@ pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode
         sz += @as(u64, lay.n2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
     }
     if (has_muon != 0) {
-        sz += (@as(u64, lay.n_total) + 256 + @as(u64, lay.D) + 4 + @as(u64, lay.L) * @as(u64, lay.D) + 8) * @sizeOf(f32);
+        const n_emb: u64 = 512 * @as(u64, lay.D);
+        const n_bias: u64 = @as(u64, lay.n_dense - lay.n_decay);
+        const m_bytes: u64 = if (rtrl_mode == 3)
+            (n_emb + n_bias) * @sizeOf(f32) + @as(u64, lay.n_decay - n_emb) * @sizeOf(u16)
+        else
+            @as(u64, lay.n_dense) * @sizeOf(f32);
+        sz += m_bytes + (512 + 2 * @as(u64, lay.D) + 8 + n_bias + 8) * @sizeOf(f32);
+        if (n_s2d > 0) sz += n_s2d * @as(u64, lay.s_rows) * @sizeOf(f32);
     }
     return sz;
+}
+
+fn findEngramWins(mod: *const qhn.gpu.GpuModel, d_state: qhn.cuda.CUdeviceptr, B: u32) ?[]u64 {
+    for (mod.engram.win_slots) |ws| if (ws.ptr == d_state and ws.wins.len == B) return ws.wins;
+    return null;
 }
 
 /// Returns `true` iff `ckpt_path` and its companion `.qstate` both exist, parse cleanly, match `(D, L, M, opt_step)`,
@@ -170,29 +184,70 @@ pub fn qstatePathAlloc(gpa: std.mem.Allocator, ckpt_path: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}.qstate", .{base});
 }
 
-fn dumpDevRegion(io: std.Io, file: std.Io.File, eng: *const qhn.gpu.GpuEngine, d_ptr: qhn.cuda.CUdeviceptr, total_bytes: usize, stage: []u8) !void {
+fn xferDevRegion(comptime is_save: bool, io: std.Io, file: std.Io.File, file_off: *u64, eng: *const qhn.gpu.GpuEngine, d_ptr: qhn.cuda.CUdeviceptr, total_bytes: usize, stage: []u8) !void {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     var off: usize = 0;
     while (off < total_bytes) {
         const chunk = @min(stage.len, total_bytes - off);
-        qhn.cuda.checkCu(qhn.cuda.cuMemcpyDtoHAsync_v2(stage.ptr, d_ptr + off, chunk, eng.stream), "qstate DtoH");
-        eng.sync();
-        try file.writeStreamingAll(io, stage[0..chunk]);
+        if (is_save) {
+            qhn.cuda.checkCu(qhn.cuda.cuMemcpyDtoHAsync_v2(stage.ptr, d_ptr + off, chunk, eng.stream), "qstate DtoH");
+            eng.sync();
+            try file.writeStreamingAll(io, stage[0..chunk]);
+        } else {
+            if ((try file.readPositionalAll(io, stage[0..chunk], file_off.*)) != chunk) return error.TruncatedQState;
+            file_off.* += chunk;
+            qhn.cuda.checkCu(qhn.cuda.cuMemcpyHtoDAsync_v2(d_ptr + off, stage.ptr, chunk, eng.stream), "qstate HtoD");
+            eng.sync();
+        }
         off += chunk;
     }
 }
 
-fn loadDevRegion(io: std.Io, file: std.Io.File, file_off: *u64, eng: *const qhn.gpu.GpuEngine, d_ptr: qhn.cuda.CUdeviceptr, total_bytes: usize, stage: []u8) !void {
-    if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
-    var off: usize = 0;
-    while (off < total_bytes) {
-        const chunk = @min(stage.len, total_bytes - off);
-        if ((try file.readPositionalAll(io, stage[0..chunk], file_off.*)) != chunk) return error.TruncatedQState;
-        file_off.* += chunk;
-        qhn.cuda.checkCu(qhn.cuda.cuMemcpyHtoDAsync_v2(d_ptr + off, stage.ptr, chunk, eng.stream), "qstate HtoD");
-        eng.sync();
-        off += chunk;
+fn xferHostBytes(comptime is_save: bool, io: std.Io, file: std.Io.File, file_off: *u64, bytes: []u8) !void {
+    if (is_save) {
+        try file.writeStreamingAll(io, bytes);
+    } else {
+        if ((try file.readPositionalAll(io, bytes, file_off.*)) != bytes.len) return error.TruncatedQState;
+        file_off.* += bytes.len;
     }
+}
+
+fn xferRtrlAndBatch(comptime is_save: bool, io: std.Io, file: std.Io.File, file_off: *u64, eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, mx: ?*const mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, rtrl_mode: u32, stage: []u8) !void {
+    const lay = mod.lay;
+    const b_u: usize = B;
+    try xferDevRegion(is_save, io, file, file_off, eng, d_batch_state, lay.stateFloats() * b_u * 4, stage);
+    if (lay.nSparse2d() > 0) {
+        const wins = findEngramWins(mod, d_batch_state, B) orelse return error.InvalidQState;
+        try xferHostBytes(is_save, io, file, file_off, std.mem.sliceAsBytes(wins));
+    }
+    if (rtrl_mode == 3) {
+        if (comptime mxfp8.enabled) {
+            const r = mx.?;
+            try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
+            try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
+            try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * 2, stage);
+        }
+    } else if (rtrl_mode == 1) {
+        try xferDevRegion(is_save, io, file, file_off, eng, mod.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D * 2, stage);
+        try xferDevRegion(is_save, io, file, file_off, eng, mod.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * 2, stage);
+    }
+}
+
+fn xferMuonAndEngram(comptime is_save: bool, io: std.Io, file: std.Io.File, file_off: *u64, eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, opt: *const qhn.optim.MuonOptimizer, rtrl_mode: u32, stage: []u8) !void {
+    const lay = mod.lay;
+    const n_emb: usize = 512 * lay.D;
+    const n_bias: usize = lay.n_dense - lay.n_decay;
+    if (rtrl_mode == 3) {
+        try xferDevRegion(is_save, io, file, file_off, eng, opt.d_m_f32, n_emb * 4, stage);
+        try xferDevRegion(is_save, io, file, file_off, eng, opt.d_m_f32 + n_emb * 4, (lay.n_decay - n_emb) * 2, stage);
+        try xferDevRegion(is_save, io, file, file_off, eng, opt.d_m_f32 + lay.n_decay * 4, n_bias * 4, stage);
+    } else try xferDevRegion(is_save, io, file, file_off, eng, opt.d_m_f32, lay.n_dense * 4, stage);
+    try xferDevRegion(is_save, io, file, file_off, eng, opt.d_r_state, 512 * 4, stage);
+    try xferDevRegion(is_save, io, file, file_off, eng, opt.d_c_state, 2 * lay.D * 4, stage);
+    try xferDevRegion(is_save, io, file, file_off, eng, opt.d_inv_mean_c, 8 * 4, stage);
+    try xferDevRegion(is_save, io, file, file_off, eng, opt.d_vb_state, n_bias * 4, stage);
+    try xferDevRegion(is_save, io, file, file_off, eng, opt.d_scale_norm, 8 * 4, stage);
+    if (lay.nSparse2d() > 0) try xferHostBytes(is_save, io, file, file_off, std.mem.sliceAsBytes(mod.engram.vs_f32));
 }
 
 pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []const u8, eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, opt: *const qhn.optim.MuonOptimizer, mx: ?*const mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, blender: *const corpus.CorpusBlender, total_bytes: u64, best_val_bpb: f64) !void {
@@ -227,29 +282,9 @@ pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
 
     const pbuf = try PinnedBuf.alloc(gpa, STAGE_BYTES);
     defer pbuf.free(gpa);
-    const stage = pbuf.slice;
-
-    const b_u: usize = B;
-    try dumpDevRegion(io, file, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
-    if (rtrl_mode == 3) {
-        if (comptime mxfp8.enabled) {
-            const r = mx.?;
-            try dumpDevRegion(io, file, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
-            try dumpDevRegion(io, file, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-            try dumpDevRegion(io, file, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16), stage);
-        }
-    } else if (rtrl_mode == 1) {
-        const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
-        const z2_bytes = lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16);
-        try dumpDevRegion(io, file, eng, mod.d_rtrl_z1d, z1_bytes, stage);
-        try dumpDevRegion(io, file, eng, mod.d_rtrl_z2d, z2_bytes, stage);
-    }
-    try dumpDevRegion(io, file, eng, opt.d_m_f32, lay.n_total * @sizeOf(f32), stage);
-    try dumpDevRegion(io, file, eng, opt.d_r_state, 256 * @sizeOf(f32), stage);
-    try dumpDevRegion(io, file, eng, opt.d_c_state, lay.D * @sizeOf(f32), stage);
-    try dumpDevRegion(io, file, eng, opt.d_inv_mean_c, 4 * @sizeOf(f32), stage);
-    try dumpDevRegion(io, file, eng, opt.d_vb_state, lay.L * lay.D * @sizeOf(f32), stage);
-    try dumpDevRegion(io, file, eng, opt.d_scale_norm, 8 * @sizeOf(f32), stage);
+    var dummy_off: u64 = 0;
+    try xferRtrlAndBatch(true, io, file, &dummy_off, eng, mod, mx, d_batch_state, B, rtrl_mode, pbuf.slice);
+    try xferMuonAndEngram(true, io, file, &dummy_off, eng, mod, opt, rtrl_mode, pbuf.slice);
 
     try file.sync(io);
     file.close(io);
@@ -277,14 +312,12 @@ pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
 
     const lay = mod.lay;
     const expect_rtrl: u32 = if (mxfp8.enabled and mx != null) 3 else if (mod.use_rtrl) 1 else 0;
-    const fsz = (try file.stat(io)).size;
-    if (fsz != expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, hdr.has_muon)) return error.TruncatedQState;
+    if ((try file.stat(io)).size != expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, hdr.has_muon)) return error.TruncatedQState;
     if (hdr.opt_step != mod.opt_step) {
         std.debug.print("[qhn-train] ERROR: qstate opt_step={d} != ckpt opt_step={d} (split-brain pair); pass --fresh-state to reset state\n", .{ hdr.opt_step, mod.opt_step });
         return error.QStateOptStepMismatch;
     }
-    const shape_bad = hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.has_rtrl != expect_rtrl or (!new_corpus and (hdr.B != B or hdr.n_lanes != blender.lanes.len));
-    if (shape_bad) {
+    if (hdr.D != lay.D or hdr.L != lay.L or hdr.M != lay.M or hdr.has_rtrl != expect_rtrl or (!new_corpus and (hdr.B != B or hdr.n_lanes != blender.lanes.len))) {
         std.debug.print("[qhn-train] ERROR: qstate shape/precision mismatch (saved {d}xL{d}xM{d} B={d} rtrl={d}, active {d}xL{d}xM{d} B={d} rtrl={d}); pass --fresh-state to reset H_t/Z/Muon\n", .{
             hdr.D, hdr.L, hdr.M, hdr.B, hdr.has_rtrl, lay.D, lay.L, lay.M, B, expect_rtrl,
         });
@@ -298,42 +331,15 @@ pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
 
     const pbuf = try PinnedBuf.alloc(gpa, STAGE_BYTES);
     defer pbuf.free(gpa);
-    const stage = pbuf.slice;
-
     if (new_corpus) {
-        // Wave transition: preserve W + Resolvent Muon moments + total_bytes/best_val; keep fresh cursors & zeroed H_t/Z.
         off = expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, 0);
     } else {
-        const lane_bytes = std.mem.sliceAsBytes(blender.lanes);
-        if ((try file.readPositionalAll(io, lane_bytes, off)) != lane_bytes.len) return error.TruncatedQState;
-        off += lane_bytes.len;
+        try xferHostBytes(false, io, file, &off, std.mem.sliceAsBytes(blender.lanes));
         for (blender.lanes) |lc| if (lc.domain_idx >= blender.domains.len) return error.InvalidQState;
         blender.rng_state = hdr.rng_state;
-
-        const b_u: usize = B;
-        try loadDevRegion(io, file, &off, eng, d_batch_state, lay.stateFloats() * b_u * @sizeOf(f32), stage);
-        if (expect_rtrl == 3) {
-            if (comptime mxfp8.enabled) {
-                const r = mx.?;
-                try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
-                try loadDevRegion(io, file, &off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-                try loadDevRegion(io, file, &off, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16), stage);
-            }
-        } else if (expect_rtrl == 1) {
-            const z1_bytes = lay.n1d() * b_u * lay.D * lay.D * @sizeOf(u16);
-            const z2_bytes = lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16);
-            try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z1d, z1_bytes, stage);
-            try loadDevRegion(io, file, &off, eng, mod.d_rtrl_z2d, z2_bytes, stage);
-        }
+        try xferRtrlAndBatch(false, io, file, &off, eng, mod, mx, d_batch_state, B, expect_rtrl, pbuf.slice);
     }
-    if (hdr.has_muon != 0) {
-        try loadDevRegion(io, file, &off, eng, opt.d_m_f32, lay.n_total * @sizeOf(f32), stage);
-        try loadDevRegion(io, file, &off, eng, opt.d_r_state, 256 * @sizeOf(f32), stage);
-        try loadDevRegion(io, file, &off, eng, opt.d_c_state, lay.D * @sizeOf(f32), stage);
-        try loadDevRegion(io, file, &off, eng, opt.d_inv_mean_c, 4 * @sizeOf(f32), stage);
-        try loadDevRegion(io, file, &off, eng, opt.d_vb_state, lay.L * lay.D * @sizeOf(f32), stage);
-        try loadDevRegion(io, file, &off, eng, opt.d_scale_norm, 8 * @sizeOf(f32), stage);
-    }
+    if (hdr.has_muon != 0) try xferMuonAndEngram(false, io, file, &off, eng, mod, opt, expect_rtrl, pbuf.slice);
     return .{ .restored = true, .total_bytes = hdr.total_bytes, .best_val_bpb = hdr.best_val_bpb };
 }
 

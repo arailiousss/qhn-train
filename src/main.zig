@@ -113,7 +113,8 @@ pub fn main(init: std.process.Init) !void {
                 qhn.gpu.estimateWorkBytes(m.lay, 1, qhn.gpu.C_CHUNK, false),
             );
             defer eng.deinit();
-            const gmod = qhn.gpu.GpuModel.initFromCpu(&eng, &m);
+            var gmod = try qhn.gpu.GpuModel.initFromCpu(gpa, &eng, &m);
+            defer gmod.deinit();
             break :blk try qt.eval.evalDomainsGpu(gpa, io, &eng, &gmod, specs, val_bytes, results);
         };
         std.debug.print("eval {s} ({s}) | mean={d:.6} BPB\n", .{ ckpt_path, if (force_cpu) "cpu" else "gpu", mean });
@@ -209,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const hdr = try qhn.ckpt.readHeader(gpa, io, path);
             const lay = try qhn.ckpt.Layout.fromHeader(hdr);
-            std.debug.print("ckpt={s} {d}xL{d}xM{d} params={d} opt_step={d}\n", .{ path, lay.D, lay.L, lay.M, lay.n_total, hdr.opt_step });
+            std.debug.print("ckpt={s} {d}xL{d}xM{d} params={d} (dense={d}, engram={d}) opt_step={d}\n", .{ path, lay.D, lay.L, lay.M, lay.n_total, lay.n_dense, lay.n_total - lay.n_dense, hdr.opt_step });
         }
     } else {
         printUsage();

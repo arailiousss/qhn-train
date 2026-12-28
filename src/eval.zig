@@ -21,14 +21,7 @@ fn readPrefix(gpa: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: u
     return buf;
 }
 
-pub fn evalDomainsCpu(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    model: *const qhn.cpu.CpuModel,
-    specs: []const corpus.DomainSpec,
-    max_bytes: usize,
-    out_results: []EvalResult,
-) !f64 {
+pub fn evalDomainsCpu(gpa: std.mem.Allocator, io: std.Io, model: *const qhn.cpu.CpuModel, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
     std.debug.assert(out_results.len == specs.len);
     var sum_bpb: f64 = 0.0;
     var logits: [256]f32 = undefined;
@@ -42,15 +35,7 @@ pub fn evalDomainsCpu(
     return if (specs.len > 0) sum_bpb / @as(f64, @floatFromInt(specs.len)) else 0.0;
 }
 
-pub fn evalDomainsGpu(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    eng: *qhn.gpu.GpuEngine,
-    mod: *const qhn.gpu.GpuModel,
-    specs: []const corpus.DomainSpec,
-    max_bytes: usize,
-    out_results: []EvalResult,
-) !f64 {
+pub fn evalDomainsGpu(gpa: std.mem.Allocator, io: std.Io, eng: *qhn.gpu.GpuEngine, mod: *qhn.gpu.GpuModel, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
     std.debug.assert(out_results.len == specs.len);
     var sum_bpb: f64 = 0.0;

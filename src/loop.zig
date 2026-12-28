@@ -127,28 +127,28 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
 
     const tile_T: usize = @as(usize, cfg.B) * @as(usize, cfg.C);
     const T: usize = tile_T * @as(usize, cfg.K);
-    const extra_perm: usize = if (KC > 4096) (T - @as(usize, cfg.B) * 4096) * 12 else 0;
+    const s2d_kv_tok: usize = m.lay.nSparse2d() * 2 * m.lay.d_s * @sizeOf(u16);
+    const extra_perm: usize = if (KC > 4096) (T - @as(usize, cfg.B) * 4096) * (12 + 2 * s2d_kv_tok) else 0;
     const perm_base = if (use_mxfp8) mxfp8.estimatePermBytesMxfp8(m.lay, cfg.B, 4) else qhn.gpu.estimatePermBytes(m.lay, cfg.B, 4);
-    var eng = qhn.gpu.GpuEngine.init(
-        perm_base + extra_perm,
-        qhn.gpu.estimateWorkBytes(m.lay, cfg.B, cfg.C, true),
-    );
+    const work_bytes = if (use_mxfp8) mxfp8.estimateWorkBytesMxfp8(m.lay, cfg.B, cfg.C) else qhn.gpu.estimateWorkBytes(m.lay, cfg.B, cfg.C, true);
+    var eng = qhn.gpu.GpuEngine.init(perm_base + extra_perm, work_bytes);
     defer eng.deinit();
 
-    var mod = qhn.gpu.GpuModel.initFromCpu(&eng, &m);
+    var mod = try qhn.gpu.GpuModel.initFromCpu(gpa, &eng, &m);
+    defer mod.deinit();
+    var opt = try qhn.optim.MuonOptimizer.init(gpa, &eng, m.lay, T);
+    defer opt.deinit();
+
     var mx_opt: ?mxfp8.Mxfp8Runner = null;
     defer if (comptime mxfp8.enabled) {
         if (mx_opt) |*r| r.deinit();
     };
     if (use_mxfp8) {
-        if (comptime mxfp8.enabled) mx_opt = mxfp8.Mxfp8Runner.init(&eng, m.lay, cfg.B, cfg.C);
+        if (comptime mxfp8.enabled) mx_opt = mxfp8.Mxfp8Runner.init(&eng, m.lay, cfg.B, cfg.C, opt.d_m_f32);
     } else {
         mod.enableRtrl(&eng, cfg.B);
     }
     _ = eng.pinPersistentInL2();
-
-    var opt = try qhn.optim.MuonOptimizer.init(gpa, &eng, m.lay, T);
-    defer opt.deinit();
 
     const d_bst = mod.allocBatchState(&eng, cfg.B);
     var total_bytes: u64 = 0;
