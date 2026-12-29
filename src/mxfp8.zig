@@ -1,10 +1,10 @@
-//! Blackwell Native MXFP8 (`E4M3` + `UE8M0`/32) Training Backend for `qhn v0.3.0` (`src/mxfp8.zig`).
+//! Blackwell Native MXFP8 (`E4M3` + `UE8M0`/32) Training Backend for `qhn` (`src/mxfp8.zig`).
 //!
 //! Combines `cuBLASLt` `VEC32_UE8M0` trunk GEMMs (`W_in`, `W_out`, `W_gu`, `W_down`), register-fused
 //! forward `E4M3` emission (`qfir_fwd_mxfp8`, `mhc_post_pre_fwd_mxfp8`, `qglu_fwd_mxfp8`), exact-FP32
 //! reversible `SO(4)` mHC with `BF16` `d_proj_all`/`d_dX4`/`d_dXn` (`-1.06 GiB`, `-26%` mHC bwd DRAM),
 //! `MXFP8` `Z_1D` RTRL (`-0.75 GiB` at `T1 B=8`), in-place `BF16` Muon matrix momentum aliasing the
-//! once-per-step `E4M3` weight cache (`-1.75 GiB`), and split CUDA Graphs overlapping `524K` CPU Engram.
+//! once-per-step `E4M3` weight cache (`-1.75 GiB`), and split CUDA Graphs overlapping Static+Episodic CPU Engram.
 
 const std = @import("std");
 const qhn = @import("qhn");

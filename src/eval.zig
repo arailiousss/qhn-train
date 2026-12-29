@@ -89,12 +89,12 @@ pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, op
         for (mod.engram.vs_f32) |v| filled += @intFromBool(v > 0.0);
         p.eng_fill = @floatCast(@as(f64, @floatFromInt(filled)) / @as(f64, @floatFromInt(@max(mod.engram.vs_f32.len, 1))));
         const n_u = @min(mod.engram.n_uniq, 2048);
-        if (n_u > 0 and mod.engram.scratch_u32.len >= mod.engram.tok_cap * 4 + n_u) {
-            const ur = mod.engram.scratch_u32[mod.engram.tok_cap * 4 ..][0..n_u];
+        if (n_u > 0 and mod.engram.scratch_u32.len >= mod.engram.tok_cap * 8 + n_u) {
+            const ur = mod.engram.scratch_u32[mod.engram.tok_cap * 8 ..][0..n_u];
             const re = 2 * lay.d_s;
             var vsq: f64 = 0;
             for (0..lay.nSparse2d()) |si| {
-                const blk = mod.engram.ms_f32[si * lay.s_rows * re ..];
+                const blk = mod.engram.ms_f32[si * lay.sTotalRows() * re ..];
                 for (ur) |row| for (blk[@as(usize, row) * re + lay.d_s ..][0..lay.d_s]) |v| {
                     vsq += @as(f64, v) * v;
                 };

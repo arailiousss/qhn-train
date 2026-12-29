@@ -1,8 +1,4 @@
-//! Atomic `.safetensors` + `.qstate` continual-learning state manager (`src/state.zig`).
-//!
-//! Streams GPU device tensors (`H_t`, `Z_1D`, `Z_2D`, and full `Resolvent Muon`
-//! moments) through a bounded `16 MB` host staging buffer so saving or resuming
-//! even `T4` (`~9 GB` continual state) stays below `50 MB` host RAM overhead.
+//! Atomic `.safetensors` + `.qstate` v4 continual-learning state manager (`src/state.zig`; `16 MB` host staging).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,7 +7,7 @@ const corpus = @import("corpus.zig");
 const mxfp8 = @import("mxfp8.zig");
 
 pub const QSTATE_MAGIC: [8]u8 = "QHNST001".*;
-pub const QSTATE_VERSION: u32 = 3;
+pub const QSTATE_VERSION: u32 = 4;
 const STAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub const QStateHeader = extern struct {
@@ -68,7 +64,7 @@ pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode
     const n_s2d: u64 = lay.nSparse2d();
     var sz: u64 = @sizeOf(QStateHeader) + @as(u64, n_lanes) * @sizeOf(corpus.LaneCursor);
     sz += @as(u64, lay.stateFloats()) * b_u * @sizeOf(f32);
-    if (n_s2d > 0) sz += b_u * @sizeOf(u64);
+    if (n_s2d > 0) sz += b_u * (@sizeOf(u64) + @sizeOf(u8) + @sizeOf(u16) + @as(u64, qhn.quat.EP_SLOTS_TOTAL) * @sizeOf(u64));
     if (rtrl_mode == 3) {
         sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D);
         sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D >> 5);
@@ -85,14 +81,9 @@ pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode
         else
             @as(u64, lay.n_dense) * @sizeOf(f32);
         sz += m_bytes + (512 + 2 * @as(u64, lay.D) + 8 + n_bias + 8) * @sizeOf(f32);
-        if (n_s2d > 0) sz += n_s2d * @as(u64, lay.s_rows) * @sizeOf(f32);
+        if (n_s2d > 0) sz += n_s2d * @as(u64, lay.sTotalRows()) * @sizeOf(f32);
     }
     return sz;
-}
-
-fn findEngramWins(mod: *const qhn.gpu.GpuModel, d_state: qhn.cuda.CUdeviceptr, B: u32) ?[]u64 {
-    for (mod.engram.win_slots) |ws| if (ws.ptr == d_state and ws.wins.len == B) return ws.wins;
-    return null;
 }
 
 /// Returns `true` iff `ckpt_path` and its companion `.qstate` both exist, parse cleanly, match `(D, L, M, opt_step)`,
@@ -217,8 +208,18 @@ fn xferRtrlAndBatch(comptime is_save: bool, io: std.Io, file: std.Io.File, file_
     const b_u: usize = B;
     try xferDevRegion(is_save, io, file, file_off, eng, d_batch_state, lay.stateFloats() * b_u * 4, stage);
     if (lay.nSparse2d() > 0) {
-        const wins = findEngramWins(mod, d_batch_state, B) orelse return error.InvalidQState;
-        try xferHostBytes(is_save, io, file, file_off, std.mem.sliceAsBytes(wins));
+        var found = false;
+        for (mod.engram.win_slots) |ws| if (ws.ptr == d_batch_state and ws.wins.len == B) {
+            try xferHostBytes(is_save, io, file, file_off, std.mem.sliceAsBytes(ws.wins));
+            try xferHostBytes(is_save, io, file, file_off, ws.wlens);
+            for (ws.eps) |*ep| {
+                try xferHostBytes(is_save, io, file, file_off, std.mem.asBytes(&ep.epoch));
+                try xferHostBytes(is_save, io, file, file_off, std.mem.sliceAsBytes(ep.slots));
+            }
+            found = true;
+            break;
+        };
+        if (!found) return error.InvalidQState;
     }
     if (rtrl_mode == 3) {
         if (comptime mxfp8.enabled) {
