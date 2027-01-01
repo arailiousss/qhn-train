@@ -25,7 +25,7 @@ pub const LiveProbe = struct {
     tile_gain: f32 = 0,
 };
 
-fn evalDomainsImpl(gpa: std.mem.Allocator, io: std.Io, ctx: anytype, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
+fn evalDomainsImpl(gpa: std.mem.Allocator, io: std.Io, cpu_m: ?*const qhn.cpu.CpuModel, gpu_e: anytype, gpu_m: anytype, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
     std.debug.assert(out_results.len == specs.len);
     var sum_bpb: f64 = 0.0;
     for (specs, 0..) |sp, i| {
@@ -35,7 +35,10 @@ fn evalDomainsImpl(gpa: std.mem.Allocator, io: std.Io, ctx: anytype, specs: []co
         const data = try gpa.alloc(u8, if (max_bytes > 0) @min(fsz, max_bytes) else fsz);
         defer gpa.free(data);
         _ = try file.readPositionalAll(io, data, 0);
-        const bpb = try ctx.evalOne(gpa, data);
+        const bpb = if (comptime @TypeOf(gpu_m) == @TypeOf(null)) blk: {
+            var logits: [256]f32 = undefined;
+            break :blk try cpu_m.?.evalBytesBpb(gpa, data, &logits);
+        } else if (comptime qhn.build_options.enable_cuda) gpu_m.evalBytesBpb(gpu_e, data) else unreachable;
         out_results[i] = .{ .name = sp.name, .bytes = data.len, .bpb = bpb };
         sum_bpb += bpb;
     }
@@ -43,26 +46,12 @@ fn evalDomainsImpl(gpa: std.mem.Allocator, io: std.Io, ctx: anytype, specs: []co
 }
 
 pub fn evalDomainsCpu(gpa: std.mem.Allocator, io: std.Io, model: *const qhn.cpu.CpuModel, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
-    const Ctx = struct {
-        m: *const qhn.cpu.CpuModel,
-        fn evalOne(self: @This(), a: std.mem.Allocator, d: []const u8) !f64 {
-            var logits: [256]f32 = undefined;
-            return self.m.evalBytesBpb(a, d, &logits);
-        }
-    };
-    return evalDomainsImpl(gpa, io, Ctx{ .m = model }, specs, max_bytes, out_results);
+    return evalDomainsImpl(gpa, io, model, null, null, specs, max_bytes, out_results);
 }
 
 pub fn evalDomainsGpu(gpa: std.mem.Allocator, io: std.Io, eng: *qhn.gpu.GpuEngine, mod: *qhn.gpu.GpuModel, specs: []const corpus.DomainSpec, max_bytes: usize, out_results: []EvalResult) !f64 {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
-    const Ctx = struct {
-        e: *qhn.gpu.GpuEngine,
-        m: *qhn.gpu.GpuModel,
-        fn evalOne(self: @This(), _: std.mem.Allocator, d: []const u8) !f64 {
-            return self.m.evalBytesBpb(self.e, d);
-        }
-    };
-    return evalDomainsImpl(gpa, io, Ctx{ .e = eng, .m = mod }, specs, max_bytes, out_results);
+    return evalDomainsImpl(gpa, io, null, eng, mod, specs, max_bytes, out_results);
 }
 
 pub fn probeScratchFloats(lay: qhn.ckpt.Layout, T: usize) usize {

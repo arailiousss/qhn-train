@@ -27,10 +27,10 @@ pub const QStateHeader = extern struct {
     best_val_bpb: f64 = 1.0e9,
 };
 
-fn syncParentDir(io: std.Io, path: []const u8) void {
+fn renameSync(io: std.Io, tmp: []const u8, dst: []const u8) !void {
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), dst, io);
     if (builtin.os.tag != .linux) return;
-    const parent = std.fs.path.dirname(path) orelse ".";
-    var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch return;
+    var dir = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(dst) orelse ".", .{}) catch return;
     defer dir.close(io);
     _ = std.os.linux.fsync(dir.handle);
 }
@@ -44,8 +44,7 @@ pub fn atomicSaveWeights(gpa: std.mem.Allocator, io: std.Io, path: []const u8, l
         defer f.close(io);
         try f.sync(io);
     }
-    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io);
-    syncParentDir(io, path);
+    try renameSync(io, tmp, path);
 }
 
 /// Atomically updates `dst_path` as a hardlink to `src_path` (`0` bytes copied; survives `src_path` pruning).
@@ -55,8 +54,7 @@ pub fn atomicHardLink(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, 
     std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
     try std.Io.Dir.cwd().hardLink(src_path, std.Io.Dir.cwd(), tmp, io, .{});
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), dst_path, io);
-    syncParentDir(io, dst_path);
+    try renameSync(io, tmp, dst_path);
 }
 
 pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode: u32, has_muon: u32) u64 {
@@ -129,9 +127,7 @@ pub const PinnedBuf = struct {
     pub fn alloc(gpa: std.mem.Allocator, len: usize) !PinnedBuf {
         if (comptime qhn.build_options.enable_cuda) {
             var raw: ?*anyopaque = null;
-            if (qhn.cuda.cuMemAllocHost_v2(&raw, len) == 0 and raw != null) {
-                return .{ .slice = @as([*]u8, @ptrCast(raw.?))[0..len], .pinned = true };
-            }
+            if (qhn.cuda.cuMemAllocHost_v2(&raw, len) == 0 and raw != null) return .{ .slice = @as([*]u8, @ptrCast(raw.?))[0..len], .pinned = true };
         }
         return .{ .slice = try gpa.alloc(u8, len), .pinned = false };
     }
@@ -139,9 +135,7 @@ pub const PinnedBuf = struct {
     pub fn free(self: PinnedBuf, gpa: std.mem.Allocator) void {
         if (self.pinned) {
             if (comptime qhn.build_options.enable_cuda) _ = qhn.cuda.cuMemFreeHost(self.slice.ptr);
-        } else {
-            gpa.free(self.slice);
-        }
+        } else gpa.free(self.slice);
     }
 };
 
@@ -156,10 +150,7 @@ pub fn readQStateHeader(io: std.Io, path: []const u8) !QStateHeader {
 }
 
 pub fn qstatePathAlloc(gpa: std.mem.Allocator, ckpt_path: []const u8) ![]u8 {
-    const base = if (std.mem.endsWith(u8, ckpt_path, ".safetensors"))
-        ckpt_path[0 .. ckpt_path.len - ".safetensors".len]
-    else
-        ckpt_path;
+    const base = if (std.mem.endsWith(u8, ckpt_path, ".safetensors")) ckpt_path[0 .. ckpt_path.len - ".safetensors".len] else ckpt_path;
     return std.fmt.allocPrint(gpa, "{s}.qstate", .{base});
 }
 
@@ -255,20 +246,7 @@ pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
 
     const lay = mod.lay;
     const rtrl_mode: u32 = if (mxfp8.enabled and mx != null) 3 else if (mod.use_rtrl) 1 else 0;
-    const hdr = QStateHeader{
-        .D = @intCast(lay.D),
-        .L = @intCast(lay.L),
-        .M = @intCast(lay.M),
-        .B = B,
-        .n_lanes = @intCast(blender.lanes.len),
-        .has_rtrl = rtrl_mode,
-        .has_muon = 1,
-        .opt_step = mod.opt_step,
-        .total_bytes = total_bytes,
-        .rng_state = blender.rng_state,
-        .corpus_hash = blender.fingerprint(),
-        .best_val_bpb = best_val_bpb,
-    };
+    const hdr = QStateHeader{ .D = @intCast(lay.D), .L = @intCast(lay.L), .M = @intCast(lay.M), .B = B, .n_lanes = @intCast(blender.lanes.len), .has_rtrl = rtrl_mode, .has_muon = 1, .opt_step = mod.opt_step, .total_bytes = total_bytes, .rng_state = blender.rng_state, .corpus_hash = blender.fingerprint(), .best_val_bpb = best_val_bpb };
     try file.writeStreamingAll(io, std.mem.asBytes(&hdr));
     try file.writeStreamingAll(io, std.mem.sliceAsBytes(blender.lanes));
 
@@ -280,27 +258,17 @@ pub fn saveContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []con
 
     try file.sync(io);
     file.close(io);
-    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), qstate_path, io);
-    syncParentDir(io, qstate_path);
+    try renameSync(io, tmp, qstate_path);
 }
 
-pub const RestoredMeta = struct {
-    restored: bool = false,
-    total_bytes: u64 = 0,
-    best_val_bpb: f64 = 1.0e9,
-};
+pub const RestoredMeta = struct { restored: bool = false, total_bytes: u64 = 0, best_val_bpb: f64 = 1.0e9 };
 
 pub fn loadContinualState(gpa: std.mem.Allocator, io: std.Io, qstate_path: []const u8, eng: *const qhn.gpu.GpuEngine, mod: *qhn.gpu.GpuModel, opt: *qhn.optim.MuonOptimizer, mx: ?*mxfp8.Mxfp8Runner, d_batch_state: qhn.cuda.CUdeviceptr, B: u32, blender: *corpus.CorpusBlender, new_corpus: bool) !RestoredMeta {
     if (!qhn.build_options.enable_cuda) return error.CudaDisabled;
-    const file = std.Io.Dir.cwd().openFile(io, qstate_path, .{}) catch return .{};
+    const hdr = readQStateHeader(io, qstate_path) catch |e| return if (e == error.FileNotFound) .{} else e;
+    const file = try std.Io.Dir.cwd().openFile(io, qstate_path, .{});
     defer file.close(io);
-
-    var hdr: QStateHeader = undefined;
-    var off: u64 = 0;
-    const hraw = std.mem.asBytes(&hdr);
-    if ((try file.readPositionalAll(io, hraw, off)) != hraw.len) return error.InvalidQState;
-    off += hraw.len;
-    if (!std.mem.eql(u8, &hdr.magic, &QSTATE_MAGIC) or hdr.version != QSTATE_VERSION) return error.InvalidQState;
+    var off: u64 = @sizeOf(QStateHeader);
 
     const lay = mod.lay;
     const expect_rtrl: u32 = if (mxfp8.enabled and mx != null) 3 else if (mod.use_rtrl) 1 else 0;

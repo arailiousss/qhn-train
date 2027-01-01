@@ -203,6 +203,10 @@ inline fn stSmQuat(sm_ptr: u32, off: u32, q: Quat) void {
     inline for (.{ q.r, q.x, q.y, q.z }, 0..) |v, j| ptx.stSharedF32(sm_ptr, off + @as(u32, @intCast(j)), v);
 }
 
+inline fn ldHcCols(b_cur: [*]addrspace(.global) const f32) [4]Quat {
+    return ptx.so4Cols(ptx.unitQuat1F32(b_cur[8], b_cur[9], b_cur[10]).q, ptx.unitQuat1F32(b_cur[11], b_cur[12], b_cur[13]).q);
+}
+
 export fn mhc_post_pre_fwd_mxfp8(inout_X4_f32: [*]addrspace(.global) f32, proj_bf16: [*]addrspace(.global) const u16, b_cur_f32: [*]addrspace(.global) const f32, b_nxt_f32: ?[*]addrspace(.global) const f32, out_Xn_bf16: [*]addrspace(.global) u16, out_rstd_f32: [*]addrspace(.global) f32, out_Xf_f32: ?[*]addrspace(.global) f32, out_e4: ?[*]addrspace(.global) u8, out_sf: ?[*]addrspace(.global) u8, T: u32, D: u32, is_last: u32) callconv(.nvptx_kernel) void {
     const warp, const lane = .{ ptx.tidX() >> 5, ptx.tidX() & 31 };
     const bt = ptx.ctaidX() * 4 + warp;
@@ -211,7 +215,7 @@ export fn mhc_post_pre_fwd_mxfp8(inout_X4_f32: [*]addrspace(.global) f32, proj_b
     const row4_off = row_off * 4;
     const ho = [4]f32{ 2.0 * ptx.sigAlgF32(b_cur_f32[4]), 2.0 * ptx.sigAlgF32(b_cur_f32[5]), 2.0 * ptx.sigAlgF32(b_cur_f32[6]), 2.0 * ptx.sigAlgF32(b_cur_f32[7]) };
     const hp: [4]f32 = if (is_last != 0) .{ 0.25, 0.25, 0.25, 0.25 } else .{ 0.5 * ptx.sigAlgF32(b_nxt_f32.?[0]), 0.5 * ptx.sigAlgF32(b_nxt_f32.?[1]), 0.5 * ptx.sigAlgF32(b_nxt_f32.?[2]), 0.5 * ptx.sigAlgF32(b_nxt_f32.?[3]) };
-    const cols = ptx.so4Cols(ptx.unitQuat1F32(b_cur_f32[8], b_cur_f32[9], b_cur_f32[10]).q, ptx.unitQuat1F32(b_cur_f32[11], b_cur_f32[12], b_cur_f32[13]).q);
+    const cols = ldHcCols(b_cur_f32);
     const qd = D >> 2;
     const use_sm = D <= 2048;
     const sm_w: usize = @as(usize, warp) * 2048 + @as(usize, lane);
@@ -267,16 +271,11 @@ export fn mhc_post_pre_fwd_mxfp8(inout_X4_f32: [*]addrspace(.global) f32, proj_b
 
 export fn mhc_top_bwd_bf16(dXn_f32: [*]addrspace(.global) const f32, Xf_f32: [*]addrspace(.global) const f32, rstd_f: [*]addrspace(.global) const f32, out_dX4_bf16: [*]addrspace(.global) u16, T: u32, D: u32) callconv(.nvptx_kernel) void {
     const tid = ptx.tidX();
-    const lane = tid & 31;
-    const bt = ptx.ctaidX() * 4 + (tid >> 5);
+    const lane, const bt = .{ tid & 31, ptx.ctaidX() * 4 + (tid >> 5) };
     if (bt >= T) return;
-    const d_u: usize = D;
-    const row_off = @as(usize, bt) * d_u;
-    const row4_off = row_off * 4;
-    const rstd = rstd_f[bt];
-    const qd = D >> 2;
-    var gx_sum: f32 = 0.0;
-    var k: u32 = lane;
+    const d_u: usize, const rstd, const qd = .{ D, rstd_f[bt], D >> 2 };
+    const row_off, const row4_off = .{ @as(usize, bt) * d_u, @as(usize, bt) * d_u * 4 };
+    var gx_sum: f32, var k: u32 = .{ 0.0, lane };
     while (k < qd) : (k += 32) {
         const idx = row_off + @as(usize, k) * 4;
         gx_sum += ptx.qDot(ptx.ldQuatMode(false, dXn_f32, idx), ptx.ldQuatMode(false, Xf_f32, idx));
@@ -298,7 +297,7 @@ export fn mhc_pre_post_bwd_bf16(inout_X4_f32: [*]addrspace(.global) f32, proj_bf
     const has_nxt = has_pre_nxt != 0;
     const sm_ptr = ptx.smemPtrU32(&sm_hc_red);
     if (tid == 0) {
-        const cols = ptx.so4Cols(ptx.unitQuat1F32(b_cur_f32[8], b_cur_f32[9], b_cur_f32[10]).q, ptx.unitQuat1F32(b_cur_f32[11], b_cur_f32[12], b_cur_f32[13]).q);
+        const cols = ldHcCols(b_cur_f32);
         inline for (0..4) |j| stSmQuat(sm_ptr, @intCast(j * 4), cols[j]);
         inline for (0..4) |s| ptx.stSharedF32(sm_ptr, @intCast(16 + s), 2.0 * ptx.sigAlgF32(b_cur_f32[4 + s]));
         inline for (0..4) |s| ptx.stSharedF32(sm_ptr, @intCast(20 + s), if (has_nxt) 0.5 * ptx.sigAlgF32(b_nxt_f32.?[s]) else 0.0);

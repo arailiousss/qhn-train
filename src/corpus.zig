@@ -9,19 +9,8 @@ const pack = @import("pack.zig");
 
 pub const MAX_DOMAINS: usize = 16;
 
-pub const LaneCursor = extern struct {
-    domain_idx: u32 = 0,
-    _pad: u32 = 0,
-    doc_idx: u64 = 0,
-    byte_off: u64 = 0,
-    doc_len: u64 = 0,
-};
-
-pub const DomainSpec = struct {
-    name: []const u8,
-    weight: f64,
-    bin_path: []const u8,
-};
+pub const LaneCursor = extern struct { domain_idx: u32 = 0, _pad: u32 = 0, doc_idx: u64 = 0, byte_off: u64 = 0, doc_len: u64 = 0 };
+pub const DomainSpec = struct { name: []const u8, weight: f64, bin_path: []const u8 };
 
 pub const DomainShard = struct {
     name: []u8,
@@ -94,17 +83,12 @@ pub fn parseDomainSpecs(gpa: std.mem.Allocator, raw: []const u8) ![]DomainSpec {
         if (c1) |idx1| {
             const rest = entry[idx1 + 1 ..];
             if (std.mem.indexOfScalar(u8, rest, ':')) |idx2| {
-                const name = entry[0..idx1];
                 const w = try std.fmt.parseFloat(f64, rest[0..idx2]);
                 const path = rest[idx2 + 1 ..];
                 if (w <= 0.0 or path.len == 0) return error.InvalidDataSpec;
-                try list.append(gpa, .{ .name = name, .weight = w, .bin_path = path });
-            } else {
-                try list.append(gpa, .{ .name = entry[0..idx1], .weight = 1.0, .bin_path = rest });
-            }
-        } else {
-            try list.append(gpa, .{ .name = "default", .weight = 1.0, .bin_path = entry });
-        }
+                try list.append(gpa, .{ .name = entry[0..idx1], .weight = w, .bin_path = path });
+            } else try list.append(gpa, .{ .name = entry[0..idx1], .weight = 1.0, .bin_path = rest });
+        } else try list.append(gpa, .{ .name = "default", .weight = 1.0, .bin_path = entry });
     }
     if (list.items.len == 0 or list.items.len > MAX_DOMAINS) return error.InvalidDataSpec;
     return list.toOwnedSlice(gpa);
@@ -124,12 +108,7 @@ fn randUnit(state: *u64) f64 {
 
 const READ_AHEAD: usize = 16384;
 
-const LaneCache = struct {
-    domain_idx: u32 = std.math.maxInt(u32),
-    base_off: u64 = 0,
-    len: usize = 0,
-    buf: [READ_AHEAD]u8 = undefined,
-};
+const LaneCache = struct { domain_idx: u32 = std.math.maxInt(u32), base_off: u64 = 0, len: usize = 0, buf: [READ_AHEAD]u8 = undefined };
 
 pub const CorpusBlender = struct {
     gpa: std.mem.Allocator,
@@ -169,16 +148,7 @@ pub const CorpusBlender = struct {
         for (caches) |*c| c.* = .{};
         const scratch = try gpa.alloc(u8, max_kc + 2);
         errdefer gpa.free(scratch);
-        var self = CorpusBlender{
-            .gpa = gpa,
-            .io = io,
-            .domains = domains,
-            .lanes = lanes,
-            .caches = caches,
-            .rng_state = if (seed == 0) 0x20260727 else seed,
-            .scratch = scratch,
-            .reset_on_doc = reset_on_doc,
-        };
+        var self = CorpusBlender{ .gpa = gpa, .io = io, .domains = domains, .lanes = lanes, .caches = caches, .rng_state = if (seed == 0) 0x20260727 else seed, .scratch = scratch, .reset_on_doc = reset_on_doc };
         for (0..B) |bi| try self.assignFreshDoc(bi, true);
         return self;
     }

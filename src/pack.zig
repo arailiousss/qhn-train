@@ -54,7 +54,7 @@ pub const ShardWriter = struct {
         const idx_buf = try gpa.alloc(u8, 64 * 1024);
         errdefer gpa.free(idx_buf);
         var self = ShardWriter{ .gpa = gpa, .io = io, .bin_file = bin_file, .idx_file = idx_file, .bin_buf = bin_buf, .idx_buf = idx_buf, .opts = opts };
-        try self.writeIdxBytes(&IDX_MAGIC);
+        try writeBuf(io, idx_file, idx_buf, &self.idx_pos, &IDX_MAGIC);
         try self.writeIdxU64(0);
         return self;
     }
@@ -81,18 +81,13 @@ pub const ShardWriter = struct {
     pub fn flush(self: *ShardWriter) !void {
         if (self.bin_pos > 0) try self.bin_file.writeStreamingAll(self.io, self.bin_buf[0..self.bin_pos]);
         if (self.idx_pos > 0) try self.idx_file.writeStreamingAll(self.io, self.idx_buf[0..self.idx_pos]);
-        self.bin_pos = 0;
-        self.idx_pos = 0;
-    }
-
-    fn writeIdxBytes(self: *ShardWriter, data: []const u8) !void {
-        try writeBuf(self.io, self.idx_file, self.idx_buf, &self.idx_pos, data);
+        self.bin_pos, self.idx_pos = .{ 0, 0 };
     }
 
     fn writeIdxU64(self: *ShardWriter, v: u64) !void {
         var b: [8]u8 = undefined;
         std.mem.writeInt(u64, &b, v, .little);
-        try self.writeIdxBytes(&b);
+        try writeBuf(self.io, self.idx_file, self.idx_buf, &self.idx_pos, &b);
     }
 
     pub fn pushDoc(self: *ShardWriter, raw: []const u8) !void {
@@ -285,27 +280,8 @@ const CompactReader = struct {
     }
 };
 
-const ColChunkMeta = struct {
-    codec: i32 = 0,
-    num_values: i64 = 0,
-    total_compressed_size: i64 = 0,
-    data_page_offset: i64 = 0,
-    dict_page_offset: i64 = -1,
-    phys_type: i32 = -1,
-    matches_col: bool = false,
-};
-
-const PageHeader = struct {
-    page_type: i32 = -1,
-    uncompressed_size: usize = 0,
-    compressed_size: usize = 0,
-    num_values: usize = 0,
-    num_nulls: usize = 0,
-    encoding: i32 = 0,
-    def_byte_len: usize = 0,
-    rep_byte_len: usize = 0,
-    is_compressed: bool = true,
-};
+const ColChunkMeta = struct { codec: i32 = 0, num_values: i64 = 0, total_compressed_size: i64 = 0, data_page_offset: i64 = 0, dict_page_offset: i64 = -1, phys_type: i32 = -1, matches_col: bool = false };
+const PageHeader = struct { page_type: i32 = -1, uncompressed_size: usize = 0, compressed_size: usize = 0, num_values: usize = 0, num_nulls: usize = 0, encoding: i32 = 0, def_byte_len: usize = 0, rep_byte_len: usize = 0, is_compressed: bool = true };
 
 fn parsePageHeader(r: *CompactReader) !PageHeader {
     var ph = PageHeader{};
@@ -673,10 +649,7 @@ pub fn packFile(sw: *ShardWriter, path: []const u8) !void {
     const got = try file.readPositionalAll(sw.io, &magic, 0);
     file.close(sw.io);
 
-    if (got >= 4 and std.mem.eql(u8, &magic, "PAR1")) {
-        try packParquet(sw, path);
-        return;
-    }
+    if (got >= 4 and std.mem.eql(u8, &magic, "PAR1")) return packParquet(sw, path);
 
     const is_zst = (got >= 4 and magic[0] == 0x28 and magic[1] == 0xb5 and magic[2] == 0x2f and magic[3] == 0xfd);
     const is_gz = (got >= 2 and magic[0] == 0x1f and magic[1] == 0x8b);

@@ -34,11 +34,7 @@ fn handleStopSignal(_: std.os.linux.SIG) callconv(.c) void {
 fn installSignalHandlers() void {
     if (builtin.os.tag != .linux) return;
     stop_requested.store(false, .release);
-    var act: std.os.linux.Sigaction = .{
-        .handler = .{ .handler = handleStopSignal },
-        .mask = std.os.linux.sigemptyset(),
-        .flags = 0,
-    };
+    var act: std.os.linux.Sigaction = .{ .handler = .{ .handler = handleStopSignal }, .mask = std.os.linux.sigemptyset(), .flags = 0 };
     _ = std.os.linux.sigaction(.INT, &act, null);
     _ = std.os.linux.sigaction(.TERM, &act, null);
 }
@@ -91,13 +87,10 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
 
     try std.Io.Dir.cwd().createDirPath(io, cfg.out_dir);
     const latest_ckpt = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{cfg.out_dir});
-    defer gpa.free(latest_ckpt);
     const latest_qs = try std.fmt.allocPrint(gpa, "{s}/latest.qstate", .{cfg.out_dir});
-    defer gpa.free(latest_qs);
     const best_ckpt = try std.fmt.allocPrint(gpa, "{s}/best.safetensors", .{cfg.out_dir});
-    defer gpa.free(best_ckpt);
     const metrics_path = try std.fmt.allocPrint(gpa, "{s}/metrics.jsonl", .{cfg.out_dir});
-    defer gpa.free(metrics_path);
+    defer for ([_][]u8{ latest_ckpt, latest_qs, best_ckpt, metrics_path }) |p| gpa.free(p);
 
     const load_path = if (cfg.resume_latest)
         try state.resolveResumeCkpt(gpa, io, cfg.out_dir, cfg.ckpt_path, !cfg.fresh_state)
@@ -194,10 +187,7 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
 
     const mcfg = qhn.optim.MuonConfig{ .lr = cfg.lr, .wd = cfg.wd };
     const t_start = std.Io.Clock.awake.now(io).nanoseconds;
-    var t_prev = t_start;
-    var bytes_since_log: u64 = 0;
-    var steps_done: u64 = 0;
-    var last_saved_step: u64 = mod.opt_step;
+    var t_prev, var bytes_since_log: u64, var steps_done: u64, var last_saved_step: u64 = .{ t_start, 0, 0, mod.opt_step };
 
     std.debug.print("[qhn-train] start {s} ({d}xL{d}xM{d}, {d} params, {s}) | B={d} C={d} K={d} | lr={e:.2} wd={d:.3} | domains={d} | out={s}\n", .{
         load_path, m.lay.D, m.lay.L, m.lay.M, m.lay.n_total, @tagName(cfg.precision), cfg.B, cfg.C, cfg.K, cfg.lr, cfg.wd, blender.domains.len, cfg.out_dir,
@@ -240,15 +230,11 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
         const tgt: []i32 = @as([*]i32, @ptrCast(@alignCast(tgt_pbs[slot].slice.ptr)))[0..T];
 
         const step_bytes = try blender.fillStepTiles(cfg.B, cfg.C, cfg.K, seq, tgt, resets);
-        for (resets, 0..) |do_rst, bi| {
-            if (do_rst) {
-                if (use_mxfp8) {
-                    if (comptime mxfp8.enabled) mx_opt.?.resetLane(&eng, &mod, d_bst, cfg.B, @intCast(bi));
-                } else {
-                    mod.resetLane(&eng, d_bst, cfg.B, @intCast(bi));
-                }
-            }
-        }
+        for (resets, 0..) |do_rst, bi| if (do_rst) {
+            if (use_mxfp8) {
+                if (comptime mxfp8.enabled) mx_opt.?.resetLane(&eng, &mod, d_bst, cfg.B, @intCast(bi));
+            } else mod.resetLane(&eng, d_bst, cfg.B, @intCast(bi));
+        };
 
         steps_done += 1;
         total_bytes += step_bytes;

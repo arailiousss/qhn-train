@@ -28,9 +28,6 @@ pub inline fn blockDimX() u32 {
 pub inline fn gridDimX() u32 {
     return ptxU32("%%nctaid.x");
 }
-pub inline fn gridDimZ() u32 {
-    return ptxU32("%%nctaid.z");
-}
 pub inline fn barSync() void {
     @"llvm.nvvm.barrier0"();
 }
@@ -70,16 +67,13 @@ inline fn shflF32(comptime mode: []const u8, val: f32, arg: u32) f32 {
 pub inline fn shflXorF32(val: f32, mask: u32) f32 {
     return shflF32("bfly", val, mask);
 }
-pub inline fn shflIdxF32(val: f32, s: u32) f32 {
-    return shflF32("idx", val, s);
+pub inline fn shflQuat4(v: f32, lb: u32) [4]f32 {
+    return .{ shflF32("idx", v, lb), shflF32("idx", v, lb | 4), shflF32("idx", v, lb | 8), shflF32("idx", v, lb | 12) };
 }
 pub inline fn warpSumF32(val: f32) f32 {
     var v = val;
     inline for (.{ 16, 8, 4, 2, 1 }) |m| v += shflXorF32(v, m);
     return v;
-}
-pub inline fn shflQuat4(v: f32, lb: u32) [4]f32 {
-    return .{ shflIdxF32(v, lb), shflIdxF32(v, lb | 4), shflIdxF32(v, lb | 8), shflIdxF32(v, lb | 12) };
 }
 pub inline fn dot4F32(a: [4]f32, b: [4]f32) f32 {
     return fmaF32(a[0], b[0], fmaF32(a[1], b[1], fmaF32(a[2], b[2], a[3] * b[3])));
@@ -90,12 +84,7 @@ pub inline fn grp8MaxF32(val: f32) f32 {
     return @max(v, shflXorF32(v, 1));
 }
 pub inline fn qMul(a: Quat, b: Quat) Quat {
-    return .{
-        .r = fmaF32(a.r, b.r, fmaF32(-a.x, b.x, fmaF32(-a.y, b.y, -(a.z * b.z)))),
-        .x = fmaF32(a.r, b.x, fmaF32(a.x, b.r, fmaF32(a.y, b.z, -(a.z * b.y)))),
-        .y = fmaF32(a.r, b.y, fmaF32(-a.x, b.z, fmaF32(a.y, b.r, a.z * b.x))),
-        .z = fmaF32(a.r, b.z, fmaF32(a.x, b.y, fmaF32(-a.y, b.x, a.z * b.r))),
-    };
+    return .{ .r = fmaF32(a.r, b.r, fmaF32(-a.x, b.x, fmaF32(-a.y, b.y, -(a.z * b.z)))), .x = fmaF32(a.r, b.x, fmaF32(a.x, b.r, fmaF32(a.y, b.z, -(a.z * b.y)))), .y = fmaF32(a.r, b.y, fmaF32(-a.x, b.z, fmaF32(a.y, b.r, a.z * b.x))), .z = fmaF32(a.r, b.z, fmaF32(a.x, b.y, fmaF32(-a.y, b.x, a.z * b.r))) };
 }
 pub inline fn qConj(a: Quat) Quat {
     return .{ .r = a.r, .x = -a.x, .y = -a.y, .z = -a.z };
@@ -119,12 +108,7 @@ pub inline fn qDot(a: Quat, b: Quat) f32 {
     return fmaF32(a.r, b.r, fmaF32(a.x, b.x, fmaF32(a.y, b.y, a.z * b.z)));
 }
 pub inline fn qLin4Arr(c: [4]f32, x: [4]Quat) Quat {
-    return .{
-        .r = fmaF32(c[0], x[0].r, fmaF32(c[1], x[1].r, fmaF32(c[2], x[2].r, c[3] * x[3].r))),
-        .x = fmaF32(c[0], x[0].x, fmaF32(c[1], x[1].x, fmaF32(c[2], x[2].x, c[3] * x[3].x))),
-        .y = fmaF32(c[0], x[0].y, fmaF32(c[1], x[1].y, fmaF32(c[2], x[2].y, c[3] * x[3].y))),
-        .z = fmaF32(c[0], x[0].z, fmaF32(c[1], x[1].z, fmaF32(c[2], x[2].z, c[3] * x[3].z))),
-    };
+    return .{ .r = fmaF32(c[0], x[0].r, fmaF32(c[1], x[1].r, fmaF32(c[2], x[2].r, c[3] * x[3].r))), .x = fmaF32(c[0], x[0].x, fmaF32(c[1], x[1].x, fmaF32(c[2], x[2].x, c[3] * x[3].x))), .y = fmaF32(c[0], x[0].y, fmaF32(c[1], x[1].y, fmaF32(c[2], x[2].y, c[3] * x[3].y))), .z = fmaF32(c[0], x[0].z, fmaF32(c[1], x[1].z, fmaF32(c[2], x[2].z, c[3] * x[3].z))) };
 }
 pub inline fn sigAlgF32(z: f32) f32 {
     return 0.5 * (1.0 + z * rsqrtExactF32(fmaF32(z, z, 1.0)));
@@ -189,15 +173,6 @@ pub inline fn f32ToBf16Bits(v: f32) u16 {
 pub inline fn bf16BitsToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
-pub inline fn f16BitsToF32(bits: u16) f32 {
-    return asm ("cvt.f32.f16 %[r], %[x];"
-        : [r] "=f" (-> f32),
-        : [x] "h" (bits),
-    );
-}
-pub inline fn unpackF16x2(v: u32) [2]f32 {
-    return .{ f16BitsToF32(@truncate(v)), f16BitsToF32(@truncate(v >> 16)) };
-}
 pub inline fn unpackBf16x2(v: u32) [2]f32 {
     return .{ @bitCast(v << 16), @bitCast(v & 0xffff0000) };
 }
@@ -225,10 +200,17 @@ pub inline fn packE4m3x4(v0: f32, v1: f32, v2: f32, v3: f32) u32 {
     return @as(u32, packE4m3x2(v0, v1)) | (@as(u32, packE4m3x2(v2, v3)) << 16);
 }
 pub inline fn unpackE4m3x2(v: u16) [2]f32 {
-    return unpackF16x2(asm ("cvt.rn.f16x2.e4m3x2 %[r], %[x];"
+    const p = asm ("cvt.rn.f16x2.e4m3x2 %[r], %[x];"
         : [r] "=r" (-> u32),
         : [x] "h" (v),
-    ));
+    );
+    return .{ asm ("cvt.f32.f16 %[r], %[x];"
+        : [r] "=f" (-> f32),
+        : [x] "h" (@as(u16, @truncate(p))),
+    ), asm ("cvt.f32.f16 %[r], %[x];"
+        : [r] "=f" (-> f32),
+        : [x] "h" (@as(u16, @truncate(p >> 16))),
+    ) };
 }
 pub inline fn cvtUe8m0Rp(x: f32) u8 {
     return @truncate(asm ("cvt.rp.satfinite.ue8m0x2.f32 %[r], 0f00000000, %[x];"
@@ -272,9 +254,6 @@ pub inline fn ldGlobalV4U32(a: u64) [4]u32 {
 }
 pub inline fn ldSharedV4U32(a: u32) [4]u32 {
     return ldSharedV4Op("ld.shared.v4.u32", a);
-}
-pub inline fn ldMatrixX4Trans(a: u32) [4]u32 {
-    return ldSharedV4Op("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16", a);
 }
 pub inline fn ldShared(comptime T: type, a: u32) T {
     if (T == f32) return asm volatile ("ld.shared.f32 %[r], [%[a]];"
@@ -441,10 +420,10 @@ pub inline fn tileMma64x64Bf16(delta: *[4][4]f32, smA: u32, smB: u32, wm: u32, w
     inline for (0..2) |ks| {
         const k_off: u32 = @as(u32, @intCast(ks)) * 16;
         const ak = k_off + a_k_l;
-        const af = ldMatrixX4Trans(smA + ak * 128 + (((wm >> 3) + a_c_l) ^ (ak & 7)) * 16);
+        const af = ldSharedV4Op("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16", smA + ak * 128 + (((wm >> 3) + a_c_l) ^ (ak & 7)) * 16);
         const bk = k_off + b_k_l;
         inline for (0..2) |np| {
-            const bf = ldMatrixX4Trans(smB + bk * 128 + (((wn >> 3) + @as(u32, @intCast(np)) * 2 + b_c_l) ^ (bk & 7)) * 16);
+            const bf = ldSharedV4Op("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16", smB + bk * 128 + (((wn >> 3) + @as(u32, @intCast(np)) * 2 + b_c_l) ^ (bk & 7)) * 16);
             mmaM16N8K16Bf16(&delta[np * 2], af, bf[0], bf[1]);
             mmaM16N8K16Bf16(&delta[np * 2 + 1], af, bf[2], bf[3]);
         }

@@ -39,30 +39,10 @@ pub fn build(b: *std.Build) void {
     else
         null;
 
-    const ptxas_dirs = [_]?[]const u8{
-        if (cuda_dir) |cd| b.fmt("{s}/bin", .{cd}) else null,
-        cuda_dir,
-        "/usr/local/cuda/bin",
-        "/opt/cuda/bin",
-        "/usr/bin",
-    };
-    const found_ptxas: ?[]const u8 = ptxas_user orelse if (firstExisting(b, io, &ptxas_dirs, &.{"ptxas"})) |hit|
-        b.fmt("{s}/{s}", .{ hit.dir, hit.name })
-    else
-        null;
+    const ptxas_dirs = [_]?[]const u8{ if (cuda_dir) |cd| b.fmt("{s}/bin", .{cd}) else null, cuda_dir, "/usr/local/cuda/bin", "/opt/cuda/bin", "/usr/bin" };
+    const found_ptxas: ?[]const u8 = ptxas_user orelse if (firstExisting(b, io, &ptxas_dirs, &.{"ptxas"})) |hit| b.fmt("{s}/{s}", .{ hit.dir, hit.name }) else null;
 
-    const lt_dirs = [_]?[]const u8{
-        cublas_dir_user,
-        if (cuda_dir) |cd| b.fmt("{s}/lib64", .{cd}) else null,
-        if (cuda_dir) |cd| b.fmt("{s}/lib/x86_64-linux-gnu", .{cd}) else null,
-        if (cuda_dir) |cd| b.fmt("{s}/lib", .{cd}) else null,
-        cuda_dir,
-        "/usr/local/cuda/lib64",
-        "/opt/cuda/lib64",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib64",
-        "/usr/lib",
-    };
+    const lt_dirs = [_]?[]const u8{ cublas_dir_user, if (cuda_dir) |cd| b.fmt("{s}/lib64", .{cd}) else null, if (cuda_dir) |cd| b.fmt("{s}/lib/x86_64-linux-gnu", .{cd}) else null, if (cuda_dir) |cd| b.fmt("{s}/lib", .{cd}) else null, cuda_dir, "/usr/local/cuda/lib64", "/opt/cuda/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib" };
     const found_lt = firstExisting(b, io, &lt_dirs, &.{ "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so" });
 
     const cuda_enabled = enable_cuda_opt orelse (found_ptxas != null and found_lt != null);
