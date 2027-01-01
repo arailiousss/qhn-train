@@ -22,6 +22,9 @@ pub inline fn ctaidY() u32 {
 pub inline fn ctaidZ() u32 {
     return ptxU32("%%ctaid.z");
 }
+pub inline fn blockDimX() u32 {
+    return ptxU32("%%ntid.x");
+}
 pub inline fn gridDimX() u32 {
     return ptxU32("%%nctaid.x");
 }
@@ -100,6 +103,9 @@ pub inline fn qConj(a: Quat) Quat {
 pub inline fn qAdd(a: Quat, b: Quat) Quat {
     return .{ .r = a.r + b.r, .x = a.x + b.x, .y = a.y + b.y, .z = a.z + b.z };
 }
+pub inline fn qMulAdd(a: Quat, b: Quat, c: Quat) Quat {
+    return qAdd(qMul(a, b), c);
+}
 pub inline fn qSub(a: Quat, b: Quat) Quat {
     return .{ .r = a.r - b.r, .x = a.x - b.x, .y = a.y - b.y, .z = a.z - b.z };
 }
@@ -155,6 +161,28 @@ pub inline fn qgluBwdQ(z: Quat, u: Quat, dh: Quat) struct { h: Quat, dz: Quat, d
         .du = qMul(dh, qConj(psi)),
         .dz = .{ .r = fmaF32(s, dpsi.r, fmaF32(beta, z.r, alpha)), .x = fmaF32(s, dpsi.x, beta * z.x), .y = fmaF32(s, dpsi.y, beta * z.y), .z = fmaF32(s, dpsi.z, beta * z.z) },
     };
+}
+
+pub inline fn quatCayleyMu(g: f32, wx: f32, wy: f32, wz: f32) struct { mu: Quat, gamma: Quat, r: f32, inv: f32, p: f32 } {
+    const r = g * g;
+    const p, const w2 = .{ 1.0 + r, fmaF32(wx, wx, fmaF32(wy, wy, wz * wz)) };
+    const inv = rcpExactF32(fmaF32(p, p, w2));
+    const opm_r, const neg_2inv = .{ 2.0 * p * inv, -2.0 * inv };
+    const mx, const my, const mz = .{ wx * neg_2inv, wy * neg_2inv, wz * neg_2inv };
+    return .{ .mu = .{ .r = opm_r - 1.0, .x = mx, .y = my, .z = mz }, .gamma = .{ .r = r * opm_r, .x = r * mx, .y = r * my, .z = r * mz }, .r = r, .inv = inv, .p = p };
+}
+pub inline fn readoutZHat(z0: Quat) struct { zh: Quat, r: f32 } {
+    const z = Quat{ .r = 1.0 + z0.r, .x = z0.x, .y = z0.y, .z = z0.z };
+    const r = rsqrtExactF32(fmaF32(z.r, z.r, fmaF32(z.x, z.x, fmaF32(z.y, z.y, fmaF32(z.z, z.z, 1.0)))));
+    return .{ .zh = .{ .r = z.r * r, .x = z.x * r, .y = z.y * r, .z = z.z * r }, .r = r };
+}
+pub inline fn readoutGateBwd(z0: Quat, y: Quat, dyg: Quat) struct { dy: Quat, dz: Quat } {
+    const z = readoutZHat(z0);
+    const dzh = qMul(qConj(y), dyg);
+    return .{ .dy = qMul(dyg, qConj(z.zh)), .dz = qRmsNormBwd(dzh, z.zh, z.r, qDot(dzh, z.zh)) };
+}
+pub inline fn f32ToBf16Bits(v: f32) u16 {
+    return @truncate(packBf16x2(v, 0.0));
 }
 
 // --- BF16 / FP16 / MXFP8 (E4M3 + UE8M0) packing ---

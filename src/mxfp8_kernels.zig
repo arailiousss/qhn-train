@@ -2,7 +2,7 @@
 //!   1. `quant_mxfp8_bf16` / `quant_mxfp8_dual_bf16`: vectorized `E4M3` + swizzled `UE8M0`/32 quantizers.
 //!   2. `qglu_fwd_mxfp8`, `qfir_fwd_mxfp8`, `qfir_bwd_bf16`: register-fused forward `E4M3` emission + `BF16` FIR backward.
 //!   3. `mhc_{post_pre_fwd_mxfp8,top_bwd_bf16,pre_post_bwd_bf16,pre0_embed_bwd_bf16}`: exact `FP32` `X4` reversal with `BF16` `d_proj`/`d_dX4`/`d_dXn` & fused `E4M3` output.
-//!   4. `rtrl_q1d_fused_update_mxfp8`: double-buffered `64x64x64` (`256`-thread, `3` CTA/SM, `B`-parallel) Tensor-Core 1D RTRL over `MXFP8` `Z_1D`.
+//!   4. `rtrl_q1d_fused_update_mxfp8` + `quat_1d_{fwd,bwd}_bf16`: `64x64x64` (`3` CTA/SM) `MXFP8` `Z_1D` RTRL & `8`-warp `BF16 UG` 1D Cayley.
 //!   5. `muon_{nesterov_sq,norm_to_f16}_bf16`: in-place `BF16` matrix momentum (`-50%` DRAM).
 
 const ptx = @import("ptx.zig");
@@ -14,6 +14,7 @@ var sm_rtrl1d_buf: [16384]u16 align(128) addrspace(.shared) = undefined;
 var sm_muon_sq: [8]f32 align(128) addrspace(.shared) = undefined;
 var sm_hc_red: [4 * 16]f32 align(16) addrspace(.shared) = undefined;
 var sm_mhc_u: [4 * 2048]f32 align(16) addrspace(.shared) = undefined;
+var sm_q1d: [8 * 2 * 4 * 32]f32 align(16) addrspace(.shared) = undefined;
 
 inline fn emitMxfp8Quad(active: bool, v0: f32, v1: f32, v2: f32, v3: f32, dst_ptr: u64, dst_sf: [*]addrspace(.global) u8, r_out: u32, kb: u32, n_tiles_k: u32, K_pad: u32, k_idx: u32, sub: u32) void {
     const mx = ptx.grp8MaxF32(if (active) @max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3))) else 0.0);
@@ -525,6 +526,176 @@ export fn rtrl_q1d_fused_update_mxfp8(noalias dh0_f32: [*]addrspace(.global) con
     ptx.barSync();
     if (z_valid) ptx.stGlobalV4U32Mode(false, z_base + (@as(u64, z_rg) * d_u + @as(u64, z_cg)), ptx.ldSharedV4U32(z_sm_off));
     if (sf_valid) z1d_sf[sf_off] = ptx.ldShared(u8, sm_sf + tid);
+}
+
+// --- 1D Quaternion Cayley Forward & Backward over `BF16 UG` (`8` warps, `-1.47 GiB` VRAM) ---
+
+inline fn stSm1dQ(sm: u32, w: u32, slot: u32, lane: u32, q: Quat) void {
+    const base = (w * 2 + slot) * 128 + lane;
+    inline for (.{ q.r, q.x, q.y, q.z }, 0..) |v, j| ptx.stSharedF32(sm, base + @as(u32, @intCast(j)) * 32, v);
+}
+inline fn ldSm1dQ(sm: u32, w: u32, slot: u32, lane: u32) Quat {
+    const base = (w * 2 + slot) * 128 + lane;
+    return .{ .r = ptx.ldSharedF32(sm, base), .x = ptx.ldSharedF32(sm, base + 32), .y = ptx.ldSharedF32(sm, base + 64), .z = ptx.ldSharedF32(sm, base + 96) };
+}
+inline fn ld1dGateBf16(UG_bf16: [*]addrspace(.global) const u16, ug: usize, d_u: usize, qd: u32, k: u32, bg: Quat) Quat {
+    return .{
+        .r = ptx.bf16BitsToF32(UG_bf16[ug + d_u + k]) + bg.r,
+        .x = ptx.bf16BitsToF32(UG_bf16[ug + d_u + qd + k]) + bg.x,
+        .y = ptx.bf16BitsToF32(UG_bf16[ug + d_u + 2 * qd + k]) + bg.y,
+        .z = ptx.bf16BitsToF32(UG_bf16[ug + d_u + 3 * qd + k]) + bg.z,
+    };
+}
+
+inline fn q1dSetup(bg_f32: [*]addrspace(.global) const f32, C: u32, D: u32) struct { warp: u32, lane: u32, qd: u32, k: u32, active: bool, d_u: usize, bg: Quat, b_off: usize, t0_b: usize, sm: u32 } {
+    const tid = ptx.tidX();
+    const warp, const lane, const qd = .{ tid >> 5, tid & 31, D >> 2 };
+    const k, const b, const d_u: usize = .{ ptx.ctaidX() * 32 + lane, ptx.ctaidY(), D };
+    const active = k < qd;
+    var bg = zq;
+    if (active) bg = .{ .r = bg_f32[k], .x = bg_f32[qd + k], .y = bg_f32[2 * qd + k], .z = bg_f32[3 * qd + k] };
+    return .{ .warp = warp, .lane = lane, .qd = qd, .k = k, .active = active, .d_u = d_u, .bg = bg, .b_off = @as(usize, b) * d_u + 4 * @as(usize, k), .t0_b = @as(usize, b) * @as(usize, C), .sm = ptx.smemPtrU32(&sm_q1d) };
+}
+
+export fn quat_1d_fwd_bf16(noalias UG_bf16: [*]addrspace(.global) const u16, noalias bg_f32: [*]addrspace(.global) const f32, noalias h_state: [*]addrspace(.global) f32, noalias out_H_f32: [*]addrspace(.global) f32, noalias out_Yb_bf16: [*]addrspace(.global) u16, C: u32, D: u32, n_tc: u32) callconv(.nvptx_kernel) void {
+    const g = q1dSetup(bg_f32, C, D);
+    var h_carry = zq;
+    if (g.warp == 0 and g.active) h_carry = ptx.ldQuatMode(false, h_state, g.b_off);
+
+    var tc0: u32 = 0;
+    while (tc0 < n_tc) : (tc0 += 8) {
+        const tc, const cnt = .{ tc0 + g.warp, @min(@as(u32, 8), n_tc - tc0) };
+        const t_start, const t_end = .{ tc * 32, @min(tc * 32 + 32, C) };
+        if (g.active and tc < n_tc) {
+            var a, var bb = .{ Quat{ .r = 1, .x = 0, .y = 0, .z = 0 }, zq };
+            var t_loc = t_start;
+            while (t_loc < t_end) : (t_loc += 1) {
+                const ug = (g.t0_b + t_loc) * 3 * g.d_u;
+                const gv = ld1dGateBf16(UG_bf16, ug, g.d_u, g.qd, g.k, g.bg);
+                const m = ptx.quatCayleyMu(gv.r, gv.x, gv.y, gv.z);
+                a = ptx.qMul(m.mu, a);
+                bb = ptx.qMulAdd(m.mu, bb, ptx.qMul(m.gamma, ptx.ldQuatBf16Mode(false, UG_bf16, ug + 4 * @as(usize, g.k))));
+            }
+            stSm1dQ(g.sm, g.warp, 0, g.lane, a);
+            stSm1dQ(g.sm, g.warp, 1, g.lane, bb);
+        }
+        ptx.barSync();
+        if (g.warp == 0 and g.active) {
+            var w: u32 = 0;
+            while (w < cnt) : (w += 1) {
+                const a, const bb = .{ ldSm1dQ(g.sm, w, 0, g.lane), ldSm1dQ(g.sm, w, 1, g.lane) };
+                stSm1dQ(g.sm, w, 0, g.lane, h_carry);
+                h_carry = ptx.qMulAdd(a, h_carry, bb);
+            }
+        }
+        ptx.barSync();
+        if (g.active and tc < n_tc) {
+            var h = ldSm1dQ(g.sm, g.warp, 0, g.lane);
+            var t_loc = t_start;
+            while (t_loc < t_end) : (t_loc += 1) {
+                const t = g.t0_b + t_loc;
+                const ug = t * 3 * g.d_u;
+                const gv = ld1dGateBf16(UG_bf16, ug, g.d_u, g.qd, g.k, g.bg);
+                const m = ptx.quatCayleyMu(gv.r, gv.x, gv.y, gv.z);
+                h = ptx.qMulAdd(m.mu, h, ptx.qMul(m.gamma, ptx.ldQuatBf16Mode(false, UG_bf16, ug + 4 * @as(usize, g.k))));
+                const o_t = t * g.d_u + 4 * @as(usize, g.k);
+                ptx.stQuatMode(false, out_H_f32, o_t, h);
+                ptx.stQuatBf16Mode(false, out_Yb_bf16, o_t, ptx.qMul(h, ptx.readoutZHat(ptx.ldQuatBf16Mode(false, UG_bf16, ug + 2 * g.d_u + 4 * @as(usize, g.k))).zh));
+            }
+        }
+        if (tc0 + 8 < n_tc) ptx.barSync();
+    }
+    if (g.warp == 0 and g.active) ptx.stQuatMode(false, h_state, g.b_off, h_carry);
+}
+
+export fn quat_1d_bwd_bf16(noalias UG_bf16: [*]addrspace(.global) const u16, noalias bg_f32: [*]addrspace(.global) const f32, noalias H_f32: [*]addrspace(.global) const f32, noalias h_init: [*]addrspace(.global) const f32, noalias inout_dY_f32: [*]addrspace(.global) f32, noalias out_dUG_bf16: [*]addrspace(.global) u16, noalias inout_grad_bg: [*]addrspace(.global) f32, noalias out_dh0: [*]addrspace(.global) f32, noalias out_K_bf16: [*]addrspace(.global) u16, noalias out_P_f32: [*]addrspace(.global) f32, C: u32, D: u32, n_tc: u32) callconv(.nvptx_kernel) void {
+    const g, const n_warps = .{ q1dSetup(bg_f32, C, D), ptx.blockDimX() >> 5 };
+    var c_carry, var s_carry, var sum_db = .{ zq, Quat{ .r = 1, .x = 0, .y = 0, .z = 0 }, zq };
+
+    var m_tile: u32 = (n_tc + 7) >> 3;
+    while (m_tile > 0) {
+        m_tile -= 1;
+        const tc0 = m_tile * 8;
+        const tc, const cnt = .{ tc0 + g.warp, @min(@as(u32, 8), n_tc - tc0) };
+        const t_start, const t_end = .{ tc * 32, @min(tc * 32 + 32, C) };
+        if (g.active and tc < n_tc) {
+            var a, var bb = .{ Quat{ .r = 1, .x = 0, .y = 0, .z = 0 }, zq };
+            var t_loc = t_end;
+            while (t_loc > t_start) {
+                t_loc -= 1;
+                const t = g.t0_b + t_loc;
+                const ug = t * 3 * g.d_u;
+                const y_off, const z_off = .{ t * g.d_u + 4 * @as(usize, g.k), ug + 2 * g.d_u + 4 * @as(usize, g.k) };
+                const rg = ptx.readoutGateBwd(ptx.ldQuatBf16Mode(false, UG_bf16, z_off), ptx.ldQuatMode(false, H_f32, y_off), ptx.ldQuatMode(false, inout_dY_f32, y_off));
+                ptx.stQuatMode(false, inout_dY_f32, y_off, rg.dy);
+                ptx.stQuatBf16Mode(false, out_dUG_bf16, z_off, rg.dz);
+                const gv = ld1dGateBf16(UG_bf16, ug, g.d_u, g.qd, g.k, g.bg);
+                const cmu = ptx.qConj(ptx.quatCayleyMu(gv.r, gv.x, gv.y, gv.z).mu);
+                a = ptx.qMul(cmu, a);
+                bb = ptx.qMul(cmu, ptx.qAdd(bb, rg.dy));
+            }
+            stSm1dQ(g.sm, g.warp, 0, g.lane, a);
+            stSm1dQ(g.sm, g.warp, 1, g.lane, bb);
+        }
+        ptx.barSync();
+        if (g.warp == 0 and g.active) {
+            var w = cnt;
+            while (w > 0) {
+                w -= 1;
+                const a, const bb = .{ ldSm1dQ(g.sm, w, 0, g.lane), ldSm1dQ(g.sm, w, 1, g.lane) };
+                stSm1dQ(g.sm, w, 0, g.lane, c_carry);
+                c_carry = ptx.qMulAdd(a, c_carry, bb);
+                stSm1dQ(g.sm, w, 1, g.lane, s_carry);
+                s_carry = ptx.qMul(s_carry, ptx.qConj(a));
+            }
+        }
+        ptx.barSync();
+        if (g.active and tc < n_tc) {
+            var carry, var s_rtrl = .{ ldSm1dQ(g.sm, g.warp, 0, g.lane), ldSm1dQ(g.sm, g.warp, 1, g.lane) };
+            var t_loc = t_end;
+            while (t_loc > t_start) {
+                t_loc -= 1;
+                const t = g.t0_b + t_loc;
+                const ug = t * 3 * g.d_u;
+                const y_off = t * g.d_u + 4 * @as(usize, g.k);
+                const dy_raw = ptx.ldQuatMode(false, inout_dY_f32, y_off);
+                const u = ptx.ldQuatBf16Mode(false, UG_bf16, ug + 4 * @as(usize, g.k));
+                const gv = ld1dGateBf16(UG_bf16, ug, g.d_u, g.qd, g.k, g.bg);
+                const m = ptx.quatCayleyMu(gv.r, gv.x, gv.y, gv.z);
+                ptx.stQuatBf16Mode(false, out_K_bf16, y_off, ptx.qMul(s_rtrl, m.gamma));
+                s_rtrl = ptx.qMul(s_rtrl, m.mu);
+                const gh = ptx.qAdd(dy_raw, carry);
+                carry = ptx.qMul(ptx.qConj(m.mu), gh);
+                ptx.stQuatBf16Mode(false, out_dUG_bf16, ug + 4 * @as(usize, g.k), ptx.qMul(ptx.qConj(m.gamma), gh));
+                var hp = zq;
+                if (t_loc > 0) hp = ptx.ldQuatMode(false, H_f32, (t - 1) * g.d_u + 4 * @as(usize, g.k)) else hp = ptx.ldQuatMode(false, h_init, g.b_off);
+                const dgm = ptx.qMul(gh, ptx.qConj(u));
+                const dmu = ptx.qAdd(ptx.qMul(gh, ptx.qConj(hp)), ptx.qScale(dgm, m.r));
+                const two_inv = 2.0 * m.inv;
+                const dp_ex = ptx.fmaF32(dgm.r, two_inv * m.p, ptx.fmaF32(dgm.x, m.mu.x, ptx.fmaF32(dgm.y, m.mu.y, dgm.z * m.mu.z)));
+                const two_den = -4.0 * (m.inv * m.inv) * ptx.fmaF32(m.p, dmu.r, ptx.fmaF32(-gv.x, dmu.x, ptx.fmaF32(-gv.y, dmu.y, -(gv.z * dmu.z))));
+                const db = Quat{ .r = 2.0 * gv.r * (ptx.fmaF32(two_inv, dmu.r, m.p * two_den) + dp_ex), .x = ptx.fmaF32(-two_inv, dmu.x, gv.x * two_den), .y = ptx.fmaF32(-two_inv, dmu.y, gv.y * two_den), .z = ptx.fmaF32(-two_inv, dmu.z, gv.z * two_den) };
+                inline for (.{ db.r, db.x, db.y, db.z }, 0..) |v, j| out_dUG_bf16[ug + g.d_u + @as(usize, @intCast(j)) * g.qd + g.k] = ptx.f32ToBf16Bits(v);
+                sum_db = ptx.qAdd(sum_db, db);
+            }
+            if (tc == 0) ptx.stQuatMode(false, out_dh0, g.b_off, carry);
+        }
+        if (m_tile > 0) ptx.barSync();
+    }
+    var tot = sum_db;
+    if (n_warps > 1) {
+        if (g.active) stSm1dQ(g.sm, g.warp, 0, g.lane, sum_db);
+        ptx.barSync();
+        if (g.warp == 0 and g.active) {
+            tot = ldSm1dQ(g.sm, 0, 0, g.lane);
+            var w: u32 = 1;
+            while (w < n_warps) : (w += 1) tot = ptx.qAdd(tot, ldSm1dQ(g.sm, w, 0, g.lane));
+        }
+    }
+    if (g.warp == 0 and g.active) {
+        ptx.stQuatMode(false, out_P_f32, g.b_off, s_carry);
+        inline for (.{ tot.r, tot.x, tot.y, tot.z }, 0..) |v, j| ptx.redAddGlobalF32(@intFromPtr(inout_grad_bg + @as(usize, @intCast(j)) * g.qd + g.k), v);
+    }
 }
 
 // --- In-place BF16 Matrix Momentum Muon Pre-Step ---
