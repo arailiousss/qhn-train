@@ -1,4 +1,4 @@
-//! Atomic `.safetensors` + `.qstate` v4 continual-learning state manager (`src/state.zig`; `16 MB` host staging).
+//! Atomic `.safetensors` + `.qstate` v5 continual-learning state manager (`src/state.zig`; `16 MB` host staging).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -7,7 +7,7 @@ const corpus = @import("corpus.zig");
 const mxfp8 = @import("mxfp8.zig");
 
 pub const QSTATE_MAGIC: [8]u8 = "QHNST001".*;
-pub const QSTATE_VERSION: u32 = 4;
+pub const QSTATE_VERSION: u32 = 5;
 const STAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub const QStateHeader = extern struct {
@@ -68,10 +68,10 @@ pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode
     if (rtrl_mode == 3) {
         sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D);
         sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D >> 5);
-        sz += @as(u64, lay.n2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
+        sz += @as(u64, lay.n2d() + lay.nQ2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
     } else if (rtrl_mode == 1) {
         sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D) * @sizeOf(u16);
-        sz += @as(u64, lay.n2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
+        sz += @as(u64, lay.n2d() + lay.nQ2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
     }
     if (has_muon != 0) {
         const n_emb: u64 = 512 * @as(u64, lay.D);
@@ -221,16 +221,19 @@ fn xferRtrlAndBatch(comptime is_save: bool, io: std.Io, file: std.Io.File, file_
         };
         if (!found) return error.InvalidQState;
     }
+    const z2_one = lay.nHeads() * b_u * lay.mHead() * lay.D * 2;
     if (rtrl_mode == 3) {
         if (comptime mxfp8.enabled) {
             const r = mx.?;
             try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D, stage);
             try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_z1d_sf, lay.n1d() * b_u * lay.D * (lay.D >> 5), stage);
-            try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * 2, stage);
+            if (lay.n2d() > 0) try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_z2d, lay.n2d() * z2_one, stage);
+            if (lay.nQ2d() > 0) try xferDevRegion(is_save, io, file, file_off, eng, r.d_rtrl_xq2d, lay.nQ2d() * z2_one, stage);
         }
     } else if (rtrl_mode == 1) {
         try xferDevRegion(is_save, io, file, file_off, eng, mod.d_rtrl_z1d, lay.n1d() * b_u * lay.D * lay.D * 2, stage);
-        try xferDevRegion(is_save, io, file, file_off, eng, mod.d_rtrl_z2d, lay.n2d() * lay.nHeads() * b_u * lay.mHead() * lay.D * 2, stage);
+        if (lay.n2d() > 0) try xferDevRegion(is_save, io, file, file_off, eng, mod.d_rtrl_z2d, lay.n2d() * z2_one, stage);
+        if (lay.nQ2d() > 0) try xferDevRegion(is_save, io, file, file_off, eng, mod.d_rtrl_xq2d, lay.nQ2d() * z2_one, stage);
     }
 }
 

@@ -5,8 +5,8 @@
     .fingerprint = 0xbecae61248a395b0,
     .dependencies = .{
         .qhn = .{
-            .url = "https://github.com/arailiousss/quaternion-householder-network/archive/refs/tags/v0.3.1.tar.gz",
-            .hash = "qhn-0.3.1-HoJ_BBzhBgBCp-NmMsmBpvP2SM6mKPSo7uFf_ee_uHHU",
+            .url = "https://github.com/arailiousss/quaternion-householder-network/archive/refs/tags/v0.4.0.tar.gz",
+            .hash = "qhn-0.4.0-HoJ_BFXMBwBGYagXVr6GEoCP9OP6fgQipSqpYE7gx0ak",
         },
     },
     .paths = .{

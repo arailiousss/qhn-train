@@ -11,13 +11,16 @@ pub const LiveProbe = struct {
     eng_uniq: usize = 0,
     eng_fill: f32 = 0,
     eng_v_rms: f32 = 0,
+    ep_hit: [4]f32 = .{ 0, 0, 0, 0 }, // Tier 2 (H100) per-bank hit rate: 3B, 4B, 6B, 8B
+    ep_fill: f32 = 0, // Tier 2 row coverage (8 x 1,024)
+    ep_v_rms: f32 = 0, // Tier 2 learned V-bank RMS
     fir_c: [4]f32 = .{ 1, 0, 0, 0 },
     fir_im: f32 = 0,
     hc: [3]f32 = .{ 0, 0, 2 }, // so4_deg, hpost, hpre_ent
-    bg: [3]f32 = .{ 0, 0, 1 }, // mu_1d, q1d_im, al_2d
+    bg: [4]f32 = .{ 0, 0, 1, 0 }, // mu_1d, q1d_im, al_2d, q2_beta
     bout_std: f32 = 0,
     eh: [3]f32 = .{ 1, 0, 0 }, // cos, e_rms, wh_rms
-    st: [3]f32 = .{ 0, 0, 0 }, // st1d_rms, st1d_im, st2d_rms
+    st: [6]f32 = .{ 0, 0, 0, 0, 0, 0 }, // st1d_rms, st1d_im, st2d_rms, stq2_rms, q2_eta_rms, q2_fill
     pct: [4]f32 = .{ 0, 0, 0, 0 }, // p50, p90, p99, max
     tile_gain: f32 = 0,
 };
@@ -63,7 +66,7 @@ pub fn evalDomainsGpu(gpa: std.mem.Allocator, io: std.Io, eng: *qhn.gpu.GpuEngin
 }
 
 pub fn probeScratchFloats(lay: qhn.ckpt.Layout, T: usize) usize {
-    return @max(512 * lay.D, @max(lay.n_dense - lay.n_decay, @max(T, lay.mHead() * lay.dHead())));
+    return @max(512 * lay.D, @max(lay.n_dense - lay.n_decay, @max(T, @max(lay.mHead() * lay.dHead(), lay.q2dStateFloats()))));
 }
 
 fn dlF32(eng: *const qhn.gpu.GpuEngine, d_src: qhn.cuda.CUdeviceptr, dst: []f32, comptime lbl: []const u8) void {
@@ -84,22 +87,50 @@ pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, op
     p.gnorm = .{ telem[1], @floatCast(@sqrt(@max(@as(f64, 0), @as(f64, grad_norm) * grad_norm - @as(f64, telem[1]) * telem[1]))) };
 
     if (lay.nSparse2d() > 0) {
+        const n_s2d = lay.nSparse2d();
+        const stot = lay.sTotalRows();
+        const s1 = lay.s_rows;
+        const s2 = stot - s1;
+        const re = 2 * lay.d_s;
         p.eng_uniq = mod.engram.n_uniq;
-        var filled: usize = 0;
-        for (mod.engram.vs_f32) |v| filled += @intFromBool(v > 0.0);
-        p.eng_fill = @floatCast(@as(f64, @floatFromInt(filled)) / @as(f64, @floatFromInt(@max(mod.engram.vs_f32.len, 1))));
+        var f1: usize = 0;
+        var f2: usize = 0;
+        for (0..n_s2d) |si| {
+            const vb = mod.engram.vs_f32[si * stot ..][0..stot];
+            for (vb[0..s1]) |v| f1 += @intFromBool(v > 0.0);
+            for (vb[s1..stot]) |v| f2 += @intFromBool(v > 0.0);
+        }
+        p.eng_fill = @floatCast(@as(f64, @floatFromInt(f1)) / @as(f64, @floatFromInt(@max(n_s2d * s1, 1))));
+        p.ep_fill = @floatCast(@as(f64, @floatFromInt(f2)) / @as(f64, @floatFromInt(@max(n_s2d * s2, 1))));
+        if (T > 0 and mod.engram.scratch_u32.len >= T * 8) {
+            var hc_ep: [4]usize = .{ 0, 0, 0, 0 };
+            for (0..T) |t| inline for (0..4) |bk| {
+                hc_ep[bk] += @intFromBool(mod.engram.scratch_u32[t * 8 + 4 + bk] != 0xFFFF_FFFF);
+            };
+            const inv_t = 1.0 / @as(f64, @floatFromInt(T));
+            inline for (0..4) |bk| p.ep_hit[bk] = @floatCast(@as(f64, @floatFromInt(hc_ep[bk])) * inv_t);
+        }
         const n_u = @min(mod.engram.n_uniq, 2048);
         if (n_u > 0 and mod.engram.scratch_u32.len >= mod.engram.tok_cap * 8 + n_u) {
             const ur = mod.engram.scratch_u32[mod.engram.tok_cap * 8 ..][0..n_u];
-            const re = 2 * lay.d_s;
             var vsq: f64 = 0;
-            for (0..lay.nSparse2d()) |si| {
-                const blk = mod.engram.ms_f32[si * lay.sTotalRows() * re ..];
+            for (0..n_s2d) |si| {
+                const blk = mod.engram.ms_f32[si * stot * re ..];
                 for (ur) |row| for (blk[@as(usize, row) * re + lay.d_s ..][0..lay.d_s]) |v| {
                     vsq += @as(f64, v) * v;
                 };
             }
-            p.eng_v_rms = @floatCast(@sqrt(vsq / @as(f64, @floatFromInt(lay.nSparse2d() * n_u * lay.d_s))));
+            p.eng_v_rms = @floatCast(@sqrt(vsq / @as(f64, @floatFromInt(n_s2d * n_u * lay.d_s))));
+        }
+        if (s2 > 0) {
+            var esq: f64 = 0;
+            for (0..n_s2d) |si| {
+                const blk = mod.engram.ms_f32[si * stot * re ..];
+                for (s1..stot) |r| for (blk[r * re + lay.d_s ..][0..lay.d_s]) |v| {
+                    esq += @as(f64, v) * v;
+                };
+            }
+            p.ep_v_rms = @floatCast(@sqrt(esq / @as(f64, @floatFromInt(n_s2d * s2 * lay.d_s))));
         }
     }
 
@@ -116,7 +147,7 @@ pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, op
     const n_tail = lay.n_dense - lay.n_decay;
     dlF32(eng, mod.d_W_f32 + lay.n_decay * 4, scratch[0..n_tail], "pr_tail");
     const tail = scratch[0..n_tail];
-    var bg_acc: [5]f64 = .{ 0, 0, 0, 0, 0 }; // mu, qim, n1, al, n2
+    var bg_acc: [7]f64 = .{ 0, 0, 0, 0, 0, 0, 0 }; // mu, qim, n1, al, n2, q2b, nq
     var fir_sq: [5]f64 = .{ 0, 0, 0, 0, 0 }; // c0..c3, im
     for (0..lay.L) |l| {
         const bg = tail[lay.offBG(l) - lay.n_decay ..][0..D];
@@ -128,9 +159,14 @@ pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, op
                 bg_acc[1] += @sqrt(@as(f64, gt.x * gt.x + gt.y * gt.y + gt.z * gt.z)) / (nm + 1.0e-12);
                 bg_acc[2] += 1;
             }
-        } else for (bg[lay.nHeads() .. lay.nHeads() + lay.nHeads() * lay.mHead()]) |dv| {
-            bg_acc[3] += 1.0 / (1.0 + @as(f64, dv) * dv);
-            bg_acc[4] += 1;
+        } else if (lay.is2d(l)) {
+            for (bg[lay.nHeads() .. lay.nHeads() + lay.nHeads() * lay.mHead()]) |dv| {
+                bg_acc[3] += 1.0 / (1.0 + @as(f64, dv) * dv);
+                bg_acc[4] += 1;
+            }
+        } else for (bg[0..lay.nHeads()]) |gv| {
+            bg_acc[5] += qhn.quat.realBeta(gv);
+            bg_acc[6] += 1;
         }
         const wf = tail[lay.offWFir(l) - lay.n_decay ..][0 .. 4 * D];
         for (0..4) |tau| for (0..qd) |k| {
@@ -140,7 +176,7 @@ pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, op
             fir_sq[4] += im;
         };
     }
-    p.bg = .{ @floatCast(bg_acc[0] / @max(bg_acc[2], 1)), @floatCast(bg_acc[1] / @max(bg_acc[2], 1)), @floatCast(bg_acc[3] / @max(bg_acc[4], 1)) };
+    p.bg = .{ @floatCast(bg_acc[0] / @max(bg_acc[2], 1)), @floatCast(bg_acc[1] / @max(bg_acc[2], 1)), @floatCast(bg_acc[3] / @max(bg_acc[4], 1)), @floatCast(bg_acc[5] / @max(bg_acc[6], 1)) };
     for (0..4) |tau| p.fir_c[tau] = @floatCast(@sqrt(fir_sq[tau] / @as(f64, @floatFromInt(lay.L * qd))));
     p.fir_im = @floatCast(@sqrt(fir_sq[4] / (fir_sq[0] + fir_sq[1] + fir_sq[2] + fir_sq[3] + 1.0e-12)));
 
@@ -175,8 +211,8 @@ pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, op
     }
     p.bout_std = @floatCast(@sqrt(@max(@as(f64, 0), bstat[1] / 256.0 - (bstat[0] / 256.0) * (bstat[0] / 256.0))));
 
-    var st: [3]f64 = .{ 0, 0, 0 };
-    const mhdh = lay.mHead() * lay.dHead();
+    var st: [6]f64 = .{ 0, 0, 0, 0, 0, 0 }; // 1d, 1d_im, 2d, q2_u, q2_eta, q2_fill
+    const H, const m_h, const mhdh, const q2_hf, const q2_sf = .{ lay.nHeads(), lay.mHead(), lay.mHead() * lay.dHead(), lay.q2dHeadFloats(), lay.q2dStateFloats() };
     for (0..lay.L) |l| {
         const base = lay.offState(l) * @as(usize, B);
         if (lay.is1d(l)) {
@@ -187,12 +223,27 @@ pub fn probeLive(eng: *const qhn.gpu.GpuEngine, mod: *const qhn.gpu.GpuModel, op
                 st[0] += @as(f64, q[0]) * q[0] + im;
                 st[1] += im;
             }
-        } else for (0..lay.nHeads()) |h| {
-            dlF32(eng, d_bst + (base + h * @as(usize, B) * mhdh) * 4, scratch[0..mhdh], "pr_s2");
-            for (scratch[0..mhdh]) |v| st[2] += @as(f64, v) * v;
+        } else if (lay.is2d(l)) {
+            for (0..H) |h| {
+                dlF32(eng, d_bst + (base + h * @as(usize, B) * mhdh) * 4, scratch[0..mhdh], "pr_s2");
+                for (scratch[0..mhdh]) |v| st[2] += @as(f64, v) * v;
+            }
+        } else {
+            dlF32(eng, d_bst + base * 4, scratch[0..q2_sf], "pr_sq2");
+            for (0..H) |h| {
+                const hs = scratch[h * q2_hf ..][0..q2_hf];
+                for (hs[m_h * m_h ..][0..mhdh]) |v| st[3] += @as(f64, v) * v;
+                for (hs[m_h * m_h + mhdh ..][0..m_h]) |ev| {
+                    st[4] += @as(f64, ev) * ev;
+                    st[5] += @floatFromInt(@intFromBool(ev != 0.0));
+                }
+            }
         }
     }
-    p.st = .{ @floatCast(@sqrt(st[0] / @as(f64, @floatFromInt(lay.n1d() * D)))), @floatCast(@sqrt(st[1] / (st[0] + 1.0e-12))), @floatCast(@sqrt(st[2] / @as(f64, @floatFromInt(lay.n2d() * lay.nHeads() * mhdh)))) };
+    const n2_e: f64 = @floatFromInt(@max(lay.n2d() * H * mhdh, 1));
+    const nq_u: f64 = @floatFromInt(@max(lay.nQ2d() * H * mhdh, 1));
+    const nq_s: f64 = @floatFromInt(@max(lay.nQ2d() * H * m_h, 1));
+    p.st = .{ @floatCast(@sqrt(st[0] / @as(f64, @floatFromInt(lay.n1d() * D)))), @floatCast(@sqrt(st[1] / (st[0] + 1.0e-12))), @floatCast(@sqrt(st[2] / n2_e)), @floatCast(@sqrt(st[3] / nq_u)), @floatCast(@sqrt(st[4] / nq_s)), @floatCast(st[5] / nq_s) };
 
     if (T > 0) {
         dlF32(eng, opt.d_step_loss, scratch[0..T], "pr_loss");
