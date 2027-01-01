@@ -65,12 +65,9 @@ pub fn expectedQStateBytes(lay: qhn.ckpt.Layout, B: u32, n_lanes: u32, rtrl_mode
     var sz: u64 = @sizeOf(QStateHeader) + @as(u64, n_lanes) * @sizeOf(corpus.LaneCursor);
     sz += @as(u64, lay.stateFloats()) * b_u * @sizeOf(f32);
     if (n_s2d > 0) sz += b_u * (@sizeOf(u64) + @sizeOf(u8) + @sizeOf(u16) + @as(u64, qhn.quat.EP_SLOTS_TOTAL) * @sizeOf(u64));
-    if (rtrl_mode == 3) {
-        sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D);
-        sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D >> 5);
-        sz += @as(u64, lay.n2d() + lay.nQ2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
-    } else if (rtrl_mode == 1) {
-        sz += @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D) * @sizeOf(u16);
+    if (rtrl_mode == 3 or rtrl_mode == 1) {
+        const d1: u64 = @as(u64, lay.n1d()) * b_u * @as(u64, lay.D) * @as(u64, lay.D);
+        sz += if (rtrl_mode == 3) d1 + (d1 >> 5) else d1 * @sizeOf(u16);
         sz += @as(u64, lay.n2d() + lay.nQ2d()) * @as(u64, lay.nHeads()) * b_u * @as(u64, lay.mHead()) * @as(u64, lay.D) * @sizeOf(u16);
     }
     if (has_muon != 0) {
@@ -93,26 +90,22 @@ pub fn isCompleteCheckpointPair(gpa: std.mem.Allocator, io: std.Io, ckpt_path: [
     const lay = qhn.ckpt.Layout.fromHeader(ck) catch return false;
     const qs_path = qstatePathAlloc(gpa, ckpt_path) catch return false;
     defer gpa.free(qs_path);
+    const hdr = readQStateHeader(io, qs_path) catch return false;
+    if (hdr.D != ck.D or hdr.L != ck.L or hdr.M != ck.M or hdr.opt_step != ck.opt_step) return false;
     const f = std.Io.Dir.cwd().openFile(io, qs_path, .{}) catch return false;
     defer f.close(io);
-    const fsz = (f.stat(io) catch return false).size;
-    var hdr: QStateHeader = undefined;
-    const raw = std.mem.asBytes(&hdr);
-    if ((f.readPositionalAll(io, raw, 0) catch return false) != raw.len) return false;
-    if (!std.mem.eql(u8, &hdr.magic, &QSTATE_MAGIC) or hdr.version != QSTATE_VERSION) return false;
-    if (hdr.D != ck.D or hdr.L != ck.L or hdr.M != ck.M or hdr.opt_step != ck.opt_step) return false;
-    return fsz == expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, hdr.has_muon);
+    return (f.stat(io) catch return false).size == expectedQStateBytes(lay, hdr.B, hdr.n_lanes, hdr.has_rtrl, hdr.has_muon);
+}
+
+fn checkCand(gpa: std.mem.Allocator, io: std.Io, path: []const u8, require_qstate: bool) bool {
+    return if (require_qstate) isCompleteCheckpointPair(gpa, io, path) else (qhn.ckpt.readHeader(gpa, io, path) catch null) != null;
 }
 
 /// Resolves the highest intact checkpoint to resume from: prefers `latest.safetensors` when complete,
 /// otherwise scans `out_dir/step_*.safetensors` descending to recover automatically from a split-brain crash.
 pub fn resolveResumeCkpt(gpa: std.mem.Allocator, io: std.Io, out_dir: []const u8, fallback_ckpt: []const u8, require_qstate: bool) ![]u8 {
     const latest = try std.fmt.allocPrint(gpa, "{s}/latest.safetensors", .{out_dir});
-    const latest_ok = if (require_qstate)
-        isCompleteCheckpointPair(gpa, io, latest)
-    else
-        (qhn.ckpt.readHeader(gpa, io, latest) catch null) != null;
-    if (latest_ok) return latest;
+    if (checkCand(gpa, io, latest, require_qstate)) return latest;
     gpa.free(latest);
 
     var ring = CheckpointRing.init(gpa, 1);
@@ -121,14 +114,9 @@ pub fn resolveResumeCkpt(gpa: std.mem.Allocator, io: std.Io, out_dir: []const u8
     var i: usize = ring.paths.items.len;
     while (i > 0) {
         i -= 1;
-        const cand = ring.paths.items[i];
-        const ok = if (require_qstate)
-            isCompleteCheckpointPair(gpa, io, cand)
-        else
-            (qhn.ckpt.readHeader(gpa, io, cand) catch null) != null;
-        if (ok) {
-            std.debug.print("[qhn-train] recovered intact checkpoint pair -> {s}\n", .{cand});
-            return gpa.dupe(u8, cand);
+        if (checkCand(gpa, io, ring.paths.items[i], require_qstate)) {
+            std.debug.print("[qhn-train] recovered intact checkpoint pair -> {s}\n", .{ring.paths.items[i]});
+            return gpa.dupe(u8, ring.paths.items[i]);
         }
     }
     return gpa.dupe(u8, fallback_ckpt);

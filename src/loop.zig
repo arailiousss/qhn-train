@@ -128,10 +128,12 @@ pub fn runTrain(gpa: std.mem.Allocator, io: std.Io, cfg: TrainConfig) !void {
     const tile_T: usize = @as(usize, cfg.B) * @as(usize, cfg.C);
     const T: usize = tile_T * @as(usize, cfg.K);
     const s2d_kv_tok: usize = m.lay.nSparse2d() * 2 * m.lay.d_s * @sizeOf(u16);
-    const extra_perm: usize = if (KC > 4096) (T - @as(usize, cfg.B) * 4096) * (12 + 2 * s2d_kv_tok) else 0;
-    const perm_base = if (use_mxfp8) mxfp8.estimatePermBytesMxfp8(m.lay, cfg.B, 4) else qhn.gpu.estimatePermBytes(m.lay, cfg.B, 4);
+    const perm_bytes = if (use_mxfp8)
+        mxfp8.estimatePermBytesMxfp8(m.lay, cfg.B, KC, 1)
+    else
+        qhn.gpu.estimatePermBytes(m.lay, cfg.B, 1) + (if (KC > 4096) (T - @as(usize, cfg.B) * 4096) * (12 + 2 * s2d_kv_tok) else 0);
     const work_bytes = if (use_mxfp8) mxfp8.estimateWorkBytesMxfp8(m.lay, cfg.B, cfg.C) else qhn.gpu.estimateWorkBytes(m.lay, cfg.B, cfg.C, true);
-    var eng = qhn.gpu.GpuEngine.init(perm_base + extra_perm, work_bytes);
+    var eng = qhn.gpu.GpuEngine.init(perm_bytes, work_bytes);
     defer eng.deinit();
 
     var mod = try qhn.gpu.GpuModel.initFromCpu(gpa, &eng, &m);

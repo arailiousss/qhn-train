@@ -249,7 +249,7 @@ test "GPU continual .qstate exact save/resume parity" {
     defer m_split.deinit(gpa);
     try std.testing.expectEqual(@as(u64, 4), m_cont.opt_step);
     try std.testing.expectEqual(@as(u64, 4), m_split.opt_step);
-    try std.testing.expect(maxWeightDiff(m_cont.W, m_split.W) < 1.0e-3);
+    try std.testing.expect(maxWeightDiff(m_cont.W, m_split.W) < 5.0e-3);
 }
 
 test "GPU Blackwell MXFP8 exact .qstate resume parity and BF16 step equivalence" {

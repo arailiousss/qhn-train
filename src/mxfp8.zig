@@ -1,10 +1,9 @@
 //! Blackwell Native MXFP8 (`E4M3` + `UE8M0`/32) Training Backend for `qhn` (`src/mxfp8.zig`).
 //!
 //! Combines `cuBLASLt` `VEC32_UE8M0` trunk GEMMs (`W_in`, `W_out`, `W_gu`, `W_down`), register-fused
-//! forward `E4M3` emission (`qfir_fwd_mxfp8`, `mhc_post_pre_fwd_mxfp8`, `qglu_fwd_mxfp8`), exact-FP32
-//! reversible `SO(4)` mHC with `BF16` `d_proj_all`/`d_dX4`/`d_dXn` (`-1.06 GiB`, `-26%` mHC bwd DRAM),
-//! `MXFP8` `Z_1D` RTRL (`-0.75 GiB` at `T1 B=8`), in-place `BF16` Muon matrix momentum aliasing the
-//! once-per-step `E4M3` weight cache (`-1.75 GiB`), and split CUDA Graphs overlapping Static+Episodic CPU Engram.
+//! forward/backward `E4M3` emission (`qfir_fwd_mxfp8`, `mhc_post_pre_fwd_mxfp8`, `qglu_{fwd,bwd}_mxfp8`),
+//! forward-cached `d_Y^T` `E4M3` (`-248 MiB`), exact-FP32 reversible `SO(4)` mHC with `BF16` `d_proj_all`/`d_dX4`/`d_dXn`,
+//! `64x64` `MXFP8` `Z_1D` RTRL, in-place `BF16` Muon momentum aliasing `E4M3` weights, and exact arenas.
 
 const std = @import("std");
 const qhn = @import("qhn");
@@ -13,22 +12,43 @@ const train_options = @import("train_options");
 pub const enabled: bool = train_options.enable_mxfp8 and qhn.build_options.enable_cuda;
 pub const Mxfp8Runner = if (enabled) BlackwellMxfp8Runner else struct {};
 
-pub fn estimatePermBytesMxfp8(lay: qhn.ckpt.Layout, B: u32, extra_states: usize) usize {
+pub fn estimatePermBytesMxfp8(lay: qhn.ckpt.Layout, B: u32, KC: usize, extra_states: usize) usize {
     const b_u: usize = B;
     const param_bytes = lay.n_dense * 2 * @sizeOf(f32) + lay.n_decay * @sizeOf(u16) + 64;
     const s2d_kv_tok = lay.nSparse2d() * 2 * lay.d_s * @sizeOf(u16);
-    const muon_bytes = lay.n_dense * @sizeOf(f32) + (512 + 2 * lay.D + (lay.n_dense - lay.n_decay) + 64) * @sizeOf(f32) + b_u * 4096 * (12 + 2 * s2d_kv_tok);
+    const muon_bytes = lay.n_dense * @sizeOf(f32) + (512 + 2 * lay.D + (lay.n_dense - lay.n_decay) + 64) * @sizeOf(f32) + b_u * KC * (12 + 2 * s2d_kv_tok);
     const z1d_bytes = lay.n1d() * b_u * lay.D * (lay.D + (lay.D >> 5));
     const z2d_bytes = (lay.n2d() + lay.nQ2d()) * lay.nHeads() * b_u * lay.mHead() * lay.D * @sizeOf(u16);
-    return param_bytes + muon_bytes + z1d_bytes + z2d_bytes + 1024 + lay.stateFloats() * @sizeOf(f32) * (b_u + extra_states) + 48 * 1024 * 1024;
+    return param_bytes + muon_bytes + z1d_bytes + z2d_bytes + 1024 + lay.stateFloats() * @sizeOf(f32) * (b_u + extra_states) + 16 * 1024 * 1024;
 }
 
 pub fn estimateWorkBytesMxfp8(lay: qhn.ckpt.Layout, B: u32, C: u32) usize {
-    const base = qhn.gpu.estimateWorkBytes(lay, B, C, true);
-    const saved = 5 * @as(usize, B) * @as(usize, C) * lay.D * @sizeOf(u16); // BF16 d_dX4 (4x) + d_dXn (1x)
-    const max_chunk: usize = if (lay.D >= 2048) 16 else 64;
-    const muon_floor = max_chunk * @max(lay.D * lay.D, (lay.P - 2 * lay.D) * lay.D) * 8 + max_chunk * 64 + 48 * 1024 * 1024;
-    return @max(if (base > saved) base - saved else muon_floor, muon_floor);
+    const b_u: usize, const c_u: usize, const d_u: usize, const l_u: usize = .{ B, C, lay.D, lay.L };
+    const t_u: usize, const h_u: usize, const mh_u: usize, const dh_u: usize = .{ b_u * c_u, lay.nHeads(), lay.mHead(), lay.dHead() };
+    const bh_u, const th_u, const n_ch = .{ b_u * h_u, t_u * h_u, @max(@as(usize, 1), c_u / qhn.gpu.WY_CHUNK) };
+    const nch_u, const td_f32, const td_bf16, const tmh_f32 = .{ bh_u * n_ch, t_u * d_u * 4, t_u * d_u * 2, th_u * mh_u * 4 };
+    const n1d, const n2d, const n_q2d = .{ lay.n1d(), @max(@as(usize, 1), lay.n2d()), lay.nQ2d() };
+    const t_pad: usize = (t_u + 31) & ~@as(usize, 31);
+    const yt_bytes = l_u * (((d_u * t_pad + 255) & ~@as(usize, 255)) + (((d_u + 127) >> 7) * (((t_pad >> 5) + 3) >> 2) * 512 + 255));
+    const d_dp_sz = t_u * @max(@max(lay.P, lay.P_q2d), 3 * d_u) * 2;
+    const p_tmp_sz = @max(t_u * @max(lay.P, lay.P_q2d) * 4, ((d_dp_sz + 255) & ~@as(usize, 255)) + td_f32);
+    const nch_mat, const nch_md, const bd_bytes = .{ nch_u * 1024 * 4, nch_u * mh_u * dh_u * 2, b_u * d_u * 4 };
+    var fwd: usize = 9 * td_f32 + (7 * l_u + 2) * td_bf16 + l_u * 3 * bd_bytes + (2 * l_u + 1) * t_u * 4 + @max(@as(usize, 1), lay.nSparse2d()) * t_u * lay.d_s * 2 + p_tmp_sz + yt_bytes;
+    fwd += n1d * (t_u * 3 * d_u * 4 + td_f32 + bd_bytes) + n2d * (5 * td_bf16 + 5 * tmh_f32 + 13 * th_u * 4 + nch_u * mh_u * 4 + (nch_mat * 3) / 2 + nch_md);
+    var bwd_loop: usize = 2 * td_f32 + 9 * tmh_f32 + (if (n_ch > 1) nch_md else 0) + (nch_mat * 3) / 2 + 4 * th_u * 4 + t_u * (h_u + h_u * mh_u) * 4;
+    if (n_q2d > 0) {
+        const qc: usize = if ((c_u & 127) == 0) 128 else if ((c_u & 63) == 0) 64 else 32;
+        const n_qch, const pc, const qr, const qth = .{ c_u / qc, mh_u + qc, mh_u + 2 * qc, bh_u * qc };
+        const q_sv = 18 * qth + bh_u * (qr * mh_u * 2 + pc * dh_u * 2 + 3 * qc * pc * 2 + mh_u * 4) + qth * mh_u * 6;
+        fwd += n_q2d * 2 * td_bf16 + n_q2d * n_qch * q_sv;
+        bwd_loop += 8 * qth + bh_u * (3 * qc * pc * 2 + 2 * pc * dh_u * 2 + pc * mh_u * 4) + qth * mh_u * 12 + (if (n_qch > 1) bh_u * (8 * mh_u * dh_u + 8 * mh_u * mh_u + 4 * mh_u) else 0);
+    }
+    const mtp_sz = t_u * 1024 * 6 + 1024 * d_u * 6;
+    const bwd_keep = 8 * td_bf16 + bh_u * mh_u * dh_u * 4 + 4 * bd_bytes + b_u * mh_u * d_u * 2;
+    const de_sz = ((t_u + 127) / 128) * 256 * d_u * 4;
+    const max_chunk: usize = if (d_u >= 2048) 16 else 64;
+    const muon_floor = max_chunk * @max(d_u * d_u, (lay.P - 2 * d_u) * d_u) * 8 + max_chunk * 64 + 1024;
+    return @max(fwd + @max(mtp_sz, bwd_keep + @max(bwd_loop, de_sz)), muon_floor) + 16 * 1024 * 1024;
 }
 
 const BlackwellMxfp8Runner = struct {
@@ -78,6 +98,7 @@ const BlackwellMxfp8Runner = struct {
         quant_mxfp8_bf16: cu.CUfunction = null,
         quant_mxfp8_dual_bf16: cu.CUfunction = null,
         qglu_fwd_mxfp8: cu.CUfunction = null,
+        qglu_bwd_mxfp8: cu.CUfunction = null,
         qfir_fwd_mxfp8: cu.CUfunction = null,
         qfir_bwd_bf16: cu.CUfunction = null,
         mhc_post_pre_fwd_mxfp8: cu.CUfunction = null,
@@ -146,38 +167,30 @@ const BlackwellMxfp8Runner = struct {
         const max_p: usize = @max(@max(lay.P, lay.P_q2d), @max(3 * lay.D, 1024));
         const max_t_pad = (max_t + 31) & ~@as(usize, 31);
         const max_p_pad = (max_p + 31) & ~@as(usize, 31);
-        const buf_sz: usize = @max(@as(usize, 32 * 1024 * 1024), max_t_pad * max_p_pad);
-        const sf_sz: usize = @max(@as(usize, 2 * 1024 * 1024), @max(sfBytes(max_t, max_p_pad), sfBytes(max_p, max_t_pad)) + 65536);
+        const buf_szs = [3]usize{ max_t_pad * max_p_pad, max_t_pad * lay.D, max_t_pad * max_p_pad };
+        const sf_sz: usize = @max(sfBytes(max_t, max_p_pad), sfBytes(max_p, max_t_pad)) + 4096;
 
         cu.checkCu(cu.cuMemAlloc_v2(&self.d_ws, self.ws_sz), "lt_ws");
-        for (&self.d_buf, &self.d_sf) |*bp, *sp| {
-            cu.checkCu(cu.cuMemAlloc_v2(bp, buf_sz), "lt_buf");
+        for (&self.d_buf, &self.d_sf, buf_szs) |*bp, *sp, bsz| {
+            cu.checkCu(cu.cuMemAlloc_v2(bp, bsz), "lt_buf");
             cu.checkCu(cu.cuMemAlloc_v2(sp, sf_sz), "lt_sf");
             cu.checkCu(cu.cuMemsetD8Async(sp.*, 127, sf_sz, eng.stream), "lt_sf_z");
         }
 
-        var w_off: usize = 0;
-        var sf_off: usize = 0;
-        const planPair = struct {
-            fn go(wo: *usize, so: *usize, rows: usize, k: usize) [2]WSlot {
-                const kp = (k + 31) & ~@as(usize, 31);
-                const rp = (rows + 31) & ~@as(usize, 31);
-                const n_s = WSlot{ .e4 = wo.*, .sf = so.* };
-                wo.* += align256(rows * kp);
-                so.* += sfBytes(rows, kp);
-                const t_s = WSlot{ .e4 = wo.*, .sf = so.* };
-                wo.* += align256(k * rp);
-                so.* += sfBytes(k, rp);
-                return .{ n_s, t_s };
-            }
-        }.go;
+        var w_off: usize, var sf_off: usize = .{ 0, 0 };
         for (0..lay.L) |l| {
-            self.w[l] = .{
-                .in = planPair(&w_off, &sf_off, lay.wInRows(l), lay.D),
-                .out = planPair(&w_off, &sf_off, lay.D, lay.D),
-                .gu = planPair(&w_off, &sf_off, 2 * lay.D, lay.D),
-                .down = planPair(&w_off, &sf_off, lay.D, lay.D),
-            };
+            const specs = .{ .{ "in", lay.wInRows(l) }, .{ "out", lay.D }, .{ "gu", 2 * lay.D }, .{ "down", lay.D } };
+            inline for (specs) |sp| {
+                const rows, const k = .{ sp[1], lay.D };
+                const kp, const rp = .{ (k + 31) & ~@as(usize, 31), (rows + 31) & ~@as(usize, 31) };
+                const n_s = WSlot{ .e4 = w_off, .sf = sf_off };
+                w_off += align256(rows * kp);
+                sf_off += sfBytes(rows, kp);
+                const t_s = WSlot{ .e4 = w_off, .sf = sf_off };
+                w_off += align256(k * rp);
+                sf_off += sfBytes(k, rp);
+                @field(self.w[l], sp[0]) = .{ n_s, t_s };
+            }
         }
         const n_emb: usize = 512 * lay.D;
         const m_bf16_end = align256(n_emb * 4 + (lay.n_decay - n_emb) * 2);
@@ -319,6 +332,9 @@ const BlackwellMxfp8Runner = struct {
         self.dispatchLt(eng, m, n, (k + 31) & ~@as(u32, 31), self.d_buf[slot], self.d_sf[slot], w.e4, w.sf, 0.0, d_C, out_bf16);
     }
 
+    inline fn allocIf(wa: anytype, active: bool, bytes: usize) cu.CUdeviceptr {
+        return if (active) wa.alloc(bytes) else 0;
+    }
     inline fn allocN(wa: anytype, comptime N: comptime_int, active: bool, bytes: usize) [N]cu.CUdeviceptr {
         var out: [N]cu.CUdeviceptr = @splat(0);
         if (active) for (&out) |*p| {
@@ -372,28 +388,25 @@ const BlackwellMxfp8Runner = struct {
         const d_Xn, const d_Xfir, const d_fir_prev, const d_rstd = .{ wa.alloc((2 * l_u + 1) * td_bf16), wa.alloc(l_u * td_bf16), wa.alloc(l_u * 3 * bd_bytes), wa.alloc((2 * l_u + 1) * t_f32) };
         const d_X_final, const d_proj = allocN(wa, 2, true, td_f32);
         const d_ff_gu, const d_ff_h = .{ wa.alloc(l_u * 2 * td_bf16), wa.alloc(td_bf16) };
-        const d_s2d_q, const d_P_tmp, const d_Y_bf16 = .{ wa.alloc(@max(@as(usize, 1), lay.nSparse2d()) * tds_bf16), wa.alloc(t_u * @max(p_u, p_q2d_u) * 4), wa.alloc(l_u * td_bf16) };
+        const d_dp_sz = align256(t_u * @max(@max(p_u, p_q2d_u), 3 * d_u) * 2);
+        const d_s2d_q, const d_P_tmp = .{ wa.alloc(@max(@as(usize, 1), lay.nSparse2d()) * tds_bf16), wa.alloc(@max(t_u * @max(p_u, p_q2d_u) * 4, d_dp_sz + td_f32)) };
+        const t_pad: u32 = (T + 31) & ~@as(u32, 31);
+        const yt_e4_one, const yt_sf_one = .{ align256(d_u * t_pad), sfBytes(d_u, t_pad) };
+        const d_Yt_e4, const d_Yt_sf = .{ wa.alloc(l_u * yt_e4_one), wa.alloc(l_u * yt_sf_one) };
         const d_UG_1d, const d_H1d_f32, const d_h1d_init = .{ wa.alloc(n1d * t_u * 3 * d_u * 4), wa.alloc(n1d * td_f32), wa.alloc(n1d * bd_bytes) };
 
         const d_Z_2d, const d_Y2d_raw, const d_U_2d = allocN(wa, 3, true, n2d * td_bf16);
         const d_W_eff = wa.alloc(n2d * 2 * td_bf16);
-        const d_A, const d_Q, const d_d_2d = allocN(wa, 3, true, n2d * tmh_f32);
-        const d_V_init, const d_V_end = allocN(wa, 2, true, n2d * tmh_f32);
+        const d_A, const d_Q, const d_d_2d, const d_V_init, const d_V_end = allocN(wa, 5, true, n2d * tmh_f32);
         const d_a_rs, const d_q_rs, const d_g_2d, const d_tau_2d, const d_bt = allocN(wa, 5, true, n2d * th_f32);
         const d_Mp = wa.alloc(n2d * 8 * th_f32);
-        const d_G_end, const d_TiL, const d_C_2d, const d_Hh, const d_dY_pad = .{ wa.alloc(n2d * nch_u * mh_u * 4), wa.alloc(n2d * (nch_mat / 2)), wa.alloc(n2d * nch_mat), wa.alloc(n2d * nch_md), wa.alloc(td_f32) };
-        const d_dRB, const d_dB = allocN(wa, 2, true, 2 * td_f32);
-        const d_dH0_2d = wa.alloc(bh_u * mhdh_bytes);
+        const d_G_end, const d_TiL, const d_C_2d, const d_Hh, const d_dY_pad, const d_dB = .{ wa.alloc(n2d * nch_u * mh_u * 4), wa.alloc(n2d * (nch_mat / 2)), wa.alloc(n2d * nch_mat), wa.alloc(n2d * nch_md), wa.alloc(td_f32), wa.alloc(2 * td_f32) };
 
         const nq_sv: usize = n_q2d * n_qch;
         const d_Q2_qrs, const d_Q2_ars, const d_Q2_g, const d_Q2_beta = allocN(wa, 4, has_q2d, nq_sv * q2_th * 4);
         const d_Q2_Z, const d_Q2_Yraw = allocN(wa, 2, has_q2d, n_q2d * td_bf16);
-        const d_Q2_Ap, const d_Q2_Up, const d_Q2_G, const d_Q2_Wr, const d_Q2_eo, const d_Q2_so, const d_Q2_e0, const d_Q2_wr = .{
-            if (has_q2d) wa.alloc(nq_sv * q2_ap_b) else 0, if (has_q2d) wa.alloc(nq_sv * q2_up_b) else 0,
-            if (has_q2d) wa.alloc(nq_sv * q2_g_b) else 0,  if (has_q2d) wa.alloc(nq_sv * q2_wr_b) else 0,
-            if (has_q2d) wa.alloc(nq_sv * q2_em_b) else 0, if (has_q2d) wa.alloc(nq_sv * q2_sm_b) else 0,
-            if (has_q2d) wa.alloc(nq_sv * q2_e0_b) else 0, if (has_q2d) wa.alloc(nq_sv * q2_th * 2) else 0,
-        };
+        const d_Q2_Ap, const d_Q2_Up, const d_Q2_G, const d_Q2_Wr = .{ allocIf(wa, has_q2d, nq_sv * q2_ap_b), allocIf(wa, has_q2d, nq_sv * q2_up_b), allocIf(wa, has_q2d, nq_sv * q2_g_b), allocIf(wa, has_q2d, nq_sv * q2_wr_b) };
+        const d_Q2_eo, const d_Q2_so, const d_Q2_e0, const d_Q2_wr = .{ allocIf(wa, has_q2d, nq_sv * q2_em_b), allocIf(wa, has_q2d, nq_sv * q2_sm_b), allocIf(wa, has_q2d, nq_sv * q2_e0_b), allocIf(wa, has_q2d, nq_sv * q2_th * 2) };
 
         cu.launch(eng.k.mhc_embed_pre0_fwd_bf16, .{ (T + 3) / 4, 1, 1 }, 128, eng.stream, .{ ptrOff(mod.d_W_f32, lay.offE(), 4), d_seq, ptrOff(mod.d_W_f32, lay.offBHc(0), 4), d_X4, d_Xn, d_rstd, T, D }, "mhc_emb0");
 
@@ -403,7 +416,6 @@ const BlackwellMxfp8Runner = struct {
             const d_fir_st_l = d_batch_state + lay.offFirState(l) * b_u * 4;
             const d_fir_prev_l = d_fir_prev + l * 3 * bd_bytes;
             const d_Xn_m = d_Xn + k1 * td_bf16;
-            const d_Yb_l = d_Y_bf16 + l * td_bf16;
             const d_st_l = d_batch_state + lay.offState(l) * b_u * 4;
 
             cu.checkCu(cu.cuMemcpyDtoDAsync_v2(d_fir_prev_l, d_fir_st_l, 3 * bd_bytes, eng.stream), "qfir_sv_hi");
@@ -414,7 +426,7 @@ const BlackwellMxfp8Runner = struct {
                 const d_UG_l = d_UG_1d + idx1 * t_u * 3 * d_u * 4;
                 cu.checkCu(cu.cuMemcpyDtoDAsync_v2(d_h1d_init + idx1 * bd_bytes, d_st_l, bd_bytes, eng.stream), "q1d_sv_hi");
                 self.linGemmPre(eng, 0, T, 3 * D, D, self.w[l].in[0], d_UG_l, false);
-                cu.launch(eng.k.quat_1d_fwd_fused, .{ q1d_grid, B, 1 }, q1d_blk, eng.stream, .{ d_UG_l, ptrOff(mod.d_W_f32, lay.offBG(l), 4), d_st_l, d_H1d_f32 + idx1 * td_f32, d_Yb_l, C, D, c1d_ntc }, "q1d_fwd");
+                cu.launch(eng.k.quat_1d_fwd_fused, .{ q1d_grid, B, 1 }, q1d_blk, eng.stream, .{ d_UG_l, ptrOff(mod.d_W_f32, lay.offBG(l), 4), d_st_l, d_H1d_f32 + idx1 * td_f32, d_ff_h, C, D, c1d_ntc }, "q1d_fwd");
             } else if (lay.is2d(l)) {
                 const j2 = lay.idx2d(l);
                 const g_end_l = d_G_end + j2 * nch_u * mh_u * 4;
@@ -422,7 +434,7 @@ const BlackwellMxfp8Runner = struct {
                 cu.launch(eng.k.q2d_prep_fwd_wy, .{ (T_h + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_P_tmp, ptrOff(mod.d_W_f32, lay.offBG(l), 4), d_dY_pad, d_U_2d + j2 * td_bf16, d_Z_2d + j2 * td_bf16, d_A + j2 * tmh_f32, d_Q + j2 * tmh_f32, d_a_rs + j2 * th_f32, d_q_rs + j2 * th_f32, d_g_2d + j2 * th_f32, d_tau_2d + j2 * th_f32, d_bt + j2 * th_f32, d_d_2d + j2 * tmh_f32, B, C, H, d_h, m_h, P }, "q2d_prep");
                 cu.launch(eng.k.q2d_build_T_inv_L_and_QA, .{ NC_h, 1, 1 }, 256, eng.stream, .{ d_A + j2 * tmh_f32, d_Q + j2 * tmh_f32, d_bt + j2 * th_f32, d_tau_2d + j2 * th_f32, d_d_2d + j2 * tmh_f32, d_TiL + j2 * (nch_mat / 2), d_C_2d + j2 * nch_mat, d_Mp + j2 * 8 * th_f32, d_V_init + j2 * tmh_f32, d_V_end + j2 * tmh_f32, g_end_l, NC_h, m_h }, "q2d_tinv");
                 cu.launch(eng.k.q2d_wy_fwd_fused, .{ (d_h + 63) / 64, B_h, 1 }, 128, eng.stream, .{ d_dY_pad, d_V_init + j2 * tmh_f32, d_V_end + j2 * tmh_f32, g_end_l, d_TiL + j2 * (nch_mat / 2), d_C_2d + j2 * nch_mat, d_Mp + j2 * 8 * th_f32, d_st_l, d_Hh + j2 * nch_md, d_W_eff + j2 * 2 * td_bf16, d_dB, n_ch, m_h, d_h }, "q2d_wy_fwd");
-                cu.launch(eng.k.q2d_readout_fwd, .{ (T_h * qd_h + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_dB, d_Z_2d + j2 * td_bf16, d_Y2d_raw + j2 * td_bf16, d_Yb_l, T_h, d_h, H, B, C }, "q2d_ro_fwd");
+                cu.launch(eng.k.q2d_readout_fwd, .{ (T_h * qd_h + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_dB, d_Z_2d + j2 * td_bf16, d_Y2d_raw + j2 * td_bf16, d_ff_h, T_h, d_h, H, B, C }, "q2d_ro_fwd");
             } else {
                 const iq = lay.idxQ2d(l);
                 self.linGemmPre(eng, 0, T, P_q2d, D, self.w[l].in[0], d_P_tmp, true);
@@ -436,12 +448,12 @@ const BlackwellMxfp8Runner = struct {
                     cu.launch(eng.k.hq2d_build_Wr_fwd, .{ (th_qch + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_G_c, d_eo_c, d_so_c, d_wr_c, d_bt_c, d_Ap_c, d_Up_c, d_st_l, d_Wr_c, B, q_c, H, m_h, d_h, q2d_hf, q2d_sf }, "hq2d_wr_fwd");
                     q2GemmBf16(eng, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, q_c, d_h, Q2_PC, d_Wr_c, qc_u * q2_pc, d_Up_c, q2_pc * dh_u, d_dB + qc * qc_u * dh_u * 4, cu.CUDA_R_32F, @as(usize, C) * dh_u, B_h);
                 }
-                cu.launch(eng.k.q2d_readout_fwd, .{ (T_h * qd_h + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_dB, d_Q2_Z + iq * td_bf16, d_Q2_Yraw + iq * td_bf16, d_Yb_l, T_h, d_h, H, B, C }, "hq2d_ro_fwd");
+                cu.launch(eng.k.q2d_readout_fwd, .{ (T_h * qd_h + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_dB, d_Q2_Z + iq * td_bf16, d_Q2_Yraw + iq * td_bf16, d_ff_h, T_h, d_h, H, B, C }, "hq2d_ro_fwd");
             }
 
             const p0_ptr, const p1_ptr, const d_fgu_l = .{ d_proj_all + k0 * td_bf16, d_proj_all + k1 * td_bf16, d_ff_gu + l * 2 * td_bf16 };
             const is_last: u32 = if (l + 1 == l_u) 1 else 0;
-            self.quantMat(eng, d_Yb_l, 0, self.d_buf[0], self.d_sf[0], T, D);
+            self.quantDual(eng, d_ff_h, .{ .e4 = self.d_buf[0], .sf = self.d_sf[0] }, .{ .e4 = d_Yt_e4 + l * yt_e4_one, .sf = d_Yt_sf + l * yt_sf_one }, T, D);
             self.linGemmPre(eng, 0, T, D, D, self.w[l].out[0], p0_ptr, true);
             cu.launch(self.k.mhc_post_pre_fwd_mxfp8, .{ (T + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_X4, p0_ptr, ptrOff(mod.d_W_f32, lay.offBHc(k0), 4), ptrOff(mod.d_W_f32, lay.offBHc(k1), 4), d_Xn_m, d_rstd + k1 * t_f32, @as(cu.CUdeviceptr, 0), self.d_buf[0], self.d_sf[0], T, D, @as(u32, 0) }, "mhc_pp0_mx");
             self.linGemmPre(eng, 0, T, 2 * D, D, self.w[l].gu[0], d_fgu_l, true);
@@ -473,23 +485,19 @@ const BlackwellMxfp8Runner = struct {
         cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, T, D, 1024, 1.0, d_dScores, cu.CUDA_R_16BF, d_E4, cu.CUDA_R_16BF, 0.0, d_proj, cu.CUDA_R_32F);
         wa.resetTo(mtp_mark);
 
-        const d_dX4, const d_dX_bf16, const d_dXn, const d_dY = .{ wa.alloc(4 * td_bf16), wa.alloc(td_bf16), wa.alloc(td_bf16), wa.alloc(td_f32) };
+        const d_dX4, const d_dX_bf16, const d_dXn, const d_dH0_2d = .{ wa.alloc(4 * td_bf16), wa.alloc(td_bf16), wa.alloc(td_bf16), wa.alloc(bh_u * mhdh_bytes) };
+        const d_dP_bf16, const d_dY = .{ d_P_tmp, d_P_tmp + d_dp_sz };
+        const d_rtrl_dh0, const d_rtrl_P, const d_rtrl_K, const d_rtrl_tmp1 = .{ allocN(wa, 2, true, bd_bytes), allocN(wa, 2, true, bd_bytes), allocN(wa, 2, true, td_bf16), wa.alloc(b_u * mh_u * d_u * 2) };
+        const bwd_loop_mark = wa.mark();
+        const d_dRB = wa.alloc(2 * td_f32);
         const d_dA, const d_dQ, const d_dd_2d = allocN(wa, 3, true, tmh_f32);
         const d_dV_end, const d_dV_init_BH, const d_dH_hist = .{ wa.alloc(2 * tmh_f32), wa.alloc(4 * tmh_f32), allocN(wa, 1, n_ch > 1, nch_md)[0] };
-        const d_dQA, const d_dBW, const d_dM = .{ wa.alloc(nch_mat / 2), wa.alloc(nch_mat), wa.alloc(4 * th_f32) };
-        const d_dg_2d, const d_dP_bf16 = .{ wa.alloc(t_u * (@as(usize, H) + @as(usize, H) * mh_u) * 4), wa.alloc(t_u * @max(@max(p_u, p_q2d_u), 3 * d_u) * 2) };
+        const d_dQA, const d_dBW, const d_dM, const d_dg_2d = .{ wa.alloc(nch_mat / 2), wa.alloc(nch_mat), wa.alloc(4 * th_f32), wa.alloc(t_u * (@as(usize, H) + @as(usize, H) * mh_u) * 4) };
         const q2_mc = has_q2d and n_qch > 1;
         const d_Q2_dbr, const d_Q2_dg = allocN(wa, 2, has_q2d, q2_th * 4);
         const d_Q2_dUb, const d_Q2_dAb = .{ allocN(wa, 2, q2_mc, bh_u * mhdh_bytes), allocN(wa, 2, q2_mc, bh_u * mh_u * mh_u * 4) };
-        const d_Q2_dWr, const d_Q2_dG, const d_Q2_dUp, const d_Q2_dAp, const d_Q2_dAQ, const d_Q2_der, const d_Q2_dec = .{
-            if (has_q2d) wa.alloc(q2_wr_b) else 0,              if (has_q2d) wa.alloc(q2_g_b) else 0,
-            if (has_q2d) wa.alloc(2 * q2_up_b) else 0,          if (has_q2d) wa.alloc(bh_u * q2_pc * mh_u * 4) else 0,
-            if (has_q2d) wa.alloc(2 * q2_th * mh_u * 4) else 0, if (has_q2d) wa.alloc(q2_em_b) else 0,
-            if (q2_mc) wa.alloc(bh_u * mh_u * 4) else 0,
-        };
-        const n_ech: u32 = (T + 127) / 128;
-        const d_de_part = wa.alloc(@as(usize, n_ech) * 256 * d_u * 4);
-        const d_rtrl_dh0, const d_rtrl_P, const d_rtrl_K, const d_rtrl_tmp1 = .{ allocN(wa, 2, true, bd_bytes), allocN(wa, 2, true, bd_bytes), allocN(wa, 2, true, td_bf16), wa.alloc(b_u * mh_u * d_u * 2) };
+        const d_Q2_dWr, const d_Q2_dG, const d_Q2_dUp, const d_Q2_dAp = .{ allocIf(wa, has_q2d, q2_wr_b), allocIf(wa, has_q2d, q2_g_b), allocIf(wa, has_q2d, 2 * q2_up_b), allocIf(wa, has_q2d, bh_u * q2_pc * mh_u * 4) };
+        const d_Q2_dAQ, const d_Q2_der, const d_Q2_dec = .{ allocIf(wa, has_q2d, 2 * q2_th * mh_u * 4), allocIf(wa, has_q2d, q2_em_b), allocIf(wa, q2_mc, bh_u * mh_u * 4) };
         var rtrl_k_busy: [2]bool, var rtrl_slot: usize, var has_2d_rtrl = .{ .{ false, false }, 0, false };
         const slot_c, const slot_a = .{ WSlot{ .e4 = self.d_buf[2], .sf = self.d_sf[2] }, WSlot{ .e4 = self.d_buf[0], .sf = self.d_sf[0] } };
 
@@ -509,10 +517,11 @@ const BlackwellMxfp8Runner = struct {
 
             self.quantDual(eng, d_dX_bf16, slot_c, slot_a, T, D);
             self.linGemmPre(eng, 2, T, D, D, self.w[l_rev].down[1], d_dY, false);
-            cu.launch(eng.k.qglu_bwd_bf16, .{ (T * qd + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_dY, d_fgu_l, d_dP_bf16, d_ff_h, T, D }, "qglu_bwd");
-            self.linGemmDwPreA(eng, D, D, T, d_ff_h, grad_beta, ptrOff(mod.d_grad_f32, lay.offWDown(l_rev), 4));
-            self.quantDual(eng, d_dP_bf16, slot_c, slot_a, T, 2 * D);
-            self.linGemmDwPreA(eng, 2 * D, D, T, d_Xn_m, grad_beta, ptrOff(mod.d_grad_f32, lay.offWGu(l_rev), 4));
+            const d_dpt_sf = d_dP_bf16 + align256(2 * d_u * t_pad);
+            cu.launch(self.k.qglu_bwd_mxfp8, .{ D >> 5, t_pad >> 5, 1 }, 256, eng.stream, .{ d_dY, d_fgu_l, self.d_buf[1], self.d_sf[1], self.d_buf[2], self.d_sf[2], d_dP_bf16, d_dpt_sf, T, D, t_pad }, "qglu_bwd_mx");
+            self.dispatchLt(eng, D, D, t_pad, self.d_buf[0], self.d_sf[0], self.d_buf[1], self.d_sf[1], grad_beta, ptrOff(mod.d_grad_f32, lay.offWDown(l_rev), 4), false);
+            self.quantMat(eng, d_Xn_m, 1, self.d_buf[1], self.d_sf[1], D, T);
+            self.dispatchLt(eng, 2 * D, D, t_pad, d_dP_bf16, d_dpt_sf, self.d_buf[1], self.d_sf[1], grad_beta, ptrOff(mod.d_grad_f32, lay.offWGu(l_rev), 4), false);
             self.linGemmPre(eng, 2, T, D, 2 * D, self.w[l_rev].gu[1], d_dXn, true);
             if (lay.isSparse2d(l_rev)) {
                 const si = lay.idxSparse2d(l_rev);
@@ -525,7 +534,7 @@ const BlackwellMxfp8Runner = struct {
 
             cu.launch(self.k.mhc_pre_post_bwd_bf16, .{ mhc_bwd_grid, 1, 1 }, 128, eng.stream, .{ d_X4, d_proj_all + k0 * td_bf16, ptrOff(mod.d_W_f32, lay.offBHc(k0), 4), ptrOff(mod.d_W_f32, lay.offBHc(k1), 4), d_dXn, d_Xn_m, d_rstd + k1 * t_f32, d_dX4, d_dX_bf16, ptrOff(mod.d_grad_f32, lay.offBHc(k0), 4), ptrOff(mod.d_grad_f32, lay.offBHc(k1), 4), T, D, @as(u32, 1) }, "mhc_ppb0_bf16");
             self.quantDual(eng, d_dX_bf16, slot_c, slot_a, T, D);
-            self.linGemmDwPreA(eng, D, D, T, d_Y_bf16 + l_rev * td_bf16, grad_beta, ptrOff(mod.d_grad_f32, lay.offWOut(l_rev), 4));
+            self.dispatchLt(eng, D, D, t_pad, self.d_buf[0], self.d_sf[0], d_Yt_e4 + l_rev * yt_e4_one, d_Yt_sf + l_rev * yt_sf_one, grad_beta, ptrOff(mod.d_grad_f32, lay.offWOut(l_rev), 4), false);
             self.linGemmPre(eng, 2, T, D, D, self.w[l_rev].out[1], d_dY, false);
 
             if (lay.is1d(l_rev)) {
@@ -595,6 +604,9 @@ const BlackwellMxfp8Runner = struct {
             cu.launch(self.k.qfir_bwd_bf16, .{ (qd + 31) / 32, B, (C + 63) / 64 }, 32, eng.stream, .{ d_proj, d_Xn_l, d_fir_prev + l_rev * 3 * bd_bytes, ptrOff(mod.d_W_f32, lay.offWFir(l_rev), 4), d_dXn, ptrOff(mod.d_grad_f32, lay.offWFir(l_rev), 4), B, C, D }, "qfir_bwd_bf16");
         }
 
+        wa.resetTo(bwd_loop_mark);
+        const n_ech: u32 = (T + 127) / 128;
+        const d_de_part = wa.alloc(@as(usize, n_ech) * 256 * d_u * 4);
         cu.launch(self.k.mhc_pre0_embed_bwd_bf16, .{ (T + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_dXn, d_X4, ptrOff(mod.d_W_f32, lay.offBHc(0), 4), d_rstd, d_dX4, d_proj, ptrOff(mod.d_grad_f32, lay.offBHc(0), 4), T, D }, "mhc_emb_bwd");
         cu.launch(eng.k.embed_grad_tile_f32, .{ (D + 255) / 256, n_ech, 8 }, 256, eng.stream, .{ d_proj, d_seq, d_de_part, T, D, @as(u32, 128) }, "emb_bwd");
         cu.launch(eng.k.reduce_rows_add_f32, .{ (256 * D + 255) / 256, 1, 1 }, 256, eng.stream, .{ d_de_part, ptrOff(mod.d_grad_f32, lay.offE(), 4), n_ech, 256 * D }, "red_dE");

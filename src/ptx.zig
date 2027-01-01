@@ -143,6 +143,19 @@ pub inline fn qRmsNormBwd(g: Quat, u: Quat, rstd: f32, mgx: f32) Quat {
 pub inline fn qgluFwdQ(z: Quat, u: Quat) Quat {
     return qMul(u, qScale(z, 0.25 * (1.0 + z.r * rsqrtExactF32(1.0 + quatNormSq(z)))));
 }
+pub inline fn qgluBwdQ(z: Quat, u: Quat, dh: Quat) struct { h: Quat, dz: Quat, du: Quat } {
+    const r = rsqrtExactF32(1.0 + quatNormSq(z));
+    const s = 0.25 * (1.0 + z.r * r);
+    const psi = qScale(z, s);
+    const dpsi = qMul(qConj(u), dh);
+    const alpha = 0.25 * qDot(dpsi, z) * r;
+    const beta = -alpha * z.r * r * r;
+    return .{
+        .h = qMul(u, psi),
+        .du = qMul(dh, qConj(psi)),
+        .dz = .{ .r = fmaF32(s, dpsi.r, fmaF32(beta, z.r, alpha)), .x = fmaF32(s, dpsi.x, beta * z.x), .y = fmaF32(s, dpsi.y, beta * z.y), .z = fmaF32(s, dpsi.z, beta * z.z) },
+    };
+}
 
 // --- BF16 / FP16 / MXFP8 (E4M3 + UE8M0) packing ---
 pub inline fn bf16BitsToF32(bits: u16) f32 {
@@ -207,31 +220,25 @@ pub inline fn sfSwizzleOffset(outer: u32, inner: u32, n_tiles_k: u32) usize {
 }
 
 // --- Shared & global memory helpers ---
-pub inline fn ldGlobalV4U32(a: u64) [4]u32 {
-    var r0: u32 = undefined;
-    var r1: u32 = undefined;
-    var r2: u32 = undefined;
-    var r3: u32 = undefined;
-    asm volatile ("ld.global.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[a]];"
-        : [r0] "=r" (r0),
-          [r1] "=r" (r1),
-          [r2] "=r" (r2),
-          [r3] "=r" (r3),
-        : [a] "l" (a),
-    );
-    return .{ r0, r1, r2, r3 };
-}
 inline fn ldSharedV4Op(comptime op: []const u8, a: u32) [4]u32 {
-    var r0: u32 = undefined;
-    var r1: u32 = undefined;
-    var r2: u32 = undefined;
-    var r3: u32 = undefined;
+    var r0: u32, var r1: u32, var r2: u32, var r3: u32 = .{ undefined, undefined, undefined, undefined };
     asm volatile (op ++ " {%[r0], %[r1], %[r2], %[r3]}, [%[a]];"
         : [r0] "=r" (r0),
           [r1] "=r" (r1),
           [r2] "=r" (r2),
           [r3] "=r" (r3),
         : [a] "r" (a),
+    );
+    return .{ r0, r1, r2, r3 };
+}
+pub inline fn ldGlobalV4U32(a: u64) [4]u32 {
+    var r0: u32, var r1: u32, var r2: u32, var r3: u32 = .{ undefined, undefined, undefined, undefined };
+    asm volatile ("ld.global.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[a]];"
+        : [r0] "=r" (r0),
+          [r1] "=r" (r1),
+          [r2] "=r" (r2),
+          [r3] "=r" (r3),
+        : [a] "l" (a),
     );
     return .{ r0, r1, r2, r3 };
 }
@@ -282,10 +289,7 @@ pub inline fn redAddGlobalF32(a: u64, v: f32) void {
     );
 }
 pub inline fn redAddQuat(a: u64, q: Quat) void {
-    redAddGlobalF32(a, q.r);
-    redAddGlobalF32(a + 4, q.x);
-    redAddGlobalF32(a + 8, q.y);
-    redAddGlobalF32(a + 12, q.z);
+    inline for (.{ q.r, q.x, q.y, q.z }, 0..) |v, j| redAddGlobalF32(a + @as(u64, j) * 4, v);
 }
 pub inline fn stGlobalU32(a: u64, v: u32) void {
     asm volatile ("st.global.u32 [%[a]], %[v];"
@@ -295,8 +299,7 @@ pub inline fn stGlobalU32(a: u64, v: u32) void {
     );
 }
 pub inline fn ldGlobalV2U32Mode(comptime cs: bool, a: u64) [2]u32 {
-    var r0: u32 = undefined;
-    var r1: u32 = undefined;
+    var r0: u32, var r1: u32 = .{ undefined, undefined };
     asm volatile ((if (cs) "ld.global.cs.v2.u32" else "ld.global.v2.u32") ++ " {%[r0], %[r1]}, [%[a]];"
         : [r0] "=r" (r0),
           [r1] "=r" (r1),
@@ -323,10 +326,7 @@ pub inline fn stGlobalV4U32Mode(comptime cs: bool, a: u64, v: [4]u32) void {
     );
 }
 pub inline fn ldQuatMode(comptime cs: bool, ptr: [*]addrspace(.global) const f32, off: usize) Quat {
-    var r: f32 = undefined;
-    var x: f32 = undefined;
-    var y: f32 = undefined;
-    var z: f32 = undefined;
+    var r: f32, var x: f32, var y: f32, var z: f32 = .{ undefined, undefined, undefined, undefined };
     asm volatile ((if (cs) "ld.global.cs.v4.f32" else "ld.global.v4.f32") ++ " {%[r], %[x], %[y], %[z]}, [%[a]];"
         : [r] "=f" (r),
           [x] "=f" (x),
@@ -386,10 +386,7 @@ pub inline fn cpAsyncWait(comptime n: comptime_int) void {
 
 // --- Tensor-Core MMA helpers ---
 pub inline fn mmaM16N8K16Bf16(d: *[4]f32, a: [4]u32, b0: u32, b1: u32) void {
-    var d0 = d[0];
-    var d1 = d[1];
-    var d2 = d[2];
-    var d3 = d[3];
+    var d0, var d1, var d2, var d3 = .{ d[0], d[1], d[2], d[3] };
     asm volatile ("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%[d0], %[d1], %[d2], %[d3]}, {%[a0], %[a1], %[a2], %[a3]}, {%[b0], %[b1]}, {%[c0], %[c1], %[c2], %[c3]};"
         : [d0] "=f" (d0),
           [d1] "=f" (d1),
