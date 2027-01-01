@@ -535,10 +535,10 @@ const BlackwellMxfp8Runner = struct {
                 cu.launch(eng.k.quat_1d_bwd_fused, .{ q1d_grid, B, 1 }, q1d_blk, eng.stream, .{ d_UG_1d + idx1 * t_u * 3 * d_u * 4, ptrOff(mod.d_W_f32, lay.offBG(l_rev), 4), d_H1d_f32 + idx1 * td_f32, d_h1d_init + idx1 * bd_bytes, d_dY, d_dP_bf16, ptrOff(mod.d_grad_f32, lay.offBG(l_rev), 4), d_dh0_l, d_rtrl_K[rtrl_slot], d_rtrl_P[rtrl_slot], C, D, c1d_ntc }, "q1d_bwd");
                 self.quantDual(eng, d_dP_bf16, slot_c, slot_a, T, 3 * D);
                 self.linGemmDwPreA(eng, 3 * D, D, T, d_Xfir_l, grad_beta, ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4));
-                const n_bz: u32 = if (D <= 256) @min(B, 8) else if (D <= 512) @min(B, 4) else @max(@as(u32, 1), @min(B / 8, 4));
+                const n_bz: u32 = if (D <= 256) @min(B, 4) else if (D <= 512) @min(B, 2) else 1;
                 cu.checkCu(cu.cuEventRecord(eng.ev_rtrl_go, eng.stream), "ev_1d_go");
                 cu.checkCu(cu.cuStreamWaitEvent(eng.rtrl_stream, eng.ev_rtrl_go, 0), "wait_1d_go");
-                cu.launch(self.k.rtrl_q1d_fused_update_mxfp8, .{ (D + 127) / 128, (D + 63) / 64, n_bz }, 512, eng.rtrl_stream, .{ d_dh0_l, d_rtrl_P[rtrl_slot], d_rtrl_K[rtrl_slot], d_Xfir_l, self.d_rtrl_z1d + idx1 * b_u * d_u * d_u, self.d_rtrl_z1d_sf + idx1 * b_u * d_u * (d_u >> 5), ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4), B, C, D }, "rtrl_1dmx");
+                cu.launch(self.k.rtrl_q1d_fused_update_mxfp8, .{ (D + 63) / 64, (D + 63) / 64, n_bz }, 256, eng.rtrl_stream, .{ d_dh0_l, d_rtrl_P[rtrl_slot], d_rtrl_K[rtrl_slot], d_Xfir_l, self.d_rtrl_z1d + idx1 * b_u * d_u * d_u, self.d_rtrl_z1d_sf + idx1 * b_u * d_u * (d_u >> 5), ptrOff(mod.d_grad_f32, lay.offWIn(l_rev), 4), B, C, D }, "rtrl_1dmx");
                 cu.checkCu(cu.cuEventRecord(eng.ev_rtrl_k_done[rtrl_slot], eng.rtrl_stream), "ev_k_done");
                 rtrl_k_busy[rtrl_slot] = true;
                 rtrl_slot ^= 1;
@@ -592,7 +592,7 @@ const BlackwellMxfp8Runner = struct {
                 for (0..n_qch) |qc| cu.launch(eng.k.hq2d_rtrl_update_x, .{ m_h, B_h, 1 }, 256, eng.rtrl_stream, .{ d_Q2_so + (iq * n_qch + qc) * q2_sm_b, d_Xfir_l, d_xq_l, B, q_c, C, @as(u32, @intCast(qc)) * q_c, m_h, D }, "hq2d_rtrl_upx");
                 self.linGemmPre(eng, 2, T, D, P_q2d, self.w[l_rev].in[1], d_proj, true);
             }
-            cu.launch(self.k.qfir_bwd_bf16, .{ (qd + 63) / 64, B, (C + 31) / 32 }, 64, eng.stream, .{ d_proj, d_Xn_l, d_fir_prev + l_rev * 3 * bd_bytes, ptrOff(mod.d_W_f32, lay.offWFir(l_rev), 4), d_dXn, ptrOff(mod.d_grad_f32, lay.offWFir(l_rev), 4), B, C, D }, "qfir_bwd_bf16");
+            cu.launch(self.k.qfir_bwd_bf16, .{ (qd + 31) / 32, B, (C + 63) / 64 }, 32, eng.stream, .{ d_proj, d_Xn_l, d_fir_prev + l_rev * 3 * bd_bytes, ptrOff(mod.d_W_f32, lay.offWFir(l_rev), 4), d_dXn, ptrOff(mod.d_grad_f32, lay.offWFir(l_rev), 4), B, C, D }, "qfir_bwd_bf16");
         }
 
         cu.launch(self.k.mhc_pre0_embed_bwd_bf16, .{ (T + 3) / 4, 1, 1 }, 128, eng.stream, .{ d_dXn, d_X4, ptrOff(mod.d_W_f32, lay.offBHc(0), 4), d_rstd, d_dX4, d_proj, ptrOff(mod.d_grad_f32, lay.offBHc(0), 4), T, D }, "mhc_emb_bwd");
