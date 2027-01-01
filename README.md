@@ -3,18 +3,18 @@
 [![CI](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml/badge.svg)](https://github.com/arailiousss/qhn-train/actions/workflows/ci.yml)
 
 **Pure-Zig production continual pretraining & Blackwell `MXFP8` training harness for [`quaternion-householder-network`](https://github.com/arailiousss/quaternion-householder-network).**  
-Imports canonical lossless `qhn` (`v0.4.0`: `3.091B E1B` `T1`, `k = 4` Quaternion FIR, Fractal `3:1` Period-16 `1D` Cayley + `L2D` `SKR2K` `SO(m_h)` Real Householder `128×512` + chunked `O(C)` `Q2D` Gated Quadratic KV Bank, `0D` Q-GLU, CPU-resident `524K` Static + `1,024`-row `H100` Dynamic Episodic 4-way LRU Quaternionic Engram, Reversible `FP32` `SO(4)` mHC, Untied Born-Cayley `k = 4` head) directly via `build.zig.zon` with zero Python, zero core edits, enforced `zig fmt --check` (zero line-packing), and a hard **`<= 4,500` Zig LoC** complexity ceiling (currently **`4,485 / 4,500` LoC**).
+Imports canonical lossless `qhn` (`v0.4.0`: `3.091B E1B` `T1`, `k = 4` Quaternion FIR, Fractal `3:1` Period-16 `1D` Cayley + `L2D` `SKR2K` `SO(m_h)` Real Householder `128×512` + chunked `O(C)` `Q2D` Gated Quadratic KV Bank, `0D` Q-GLU, CPU-resident `524K` Static + `1,024`-row `H100` Dynamic Episodic 4-way LRU Quaternionic Engram, Reversible `FP32` `SO(4)` mHC, Untied Born-Cayley `k = 4` head) directly via `build.zig.zon` with zero Python, zero core edits, enforced `zig fmt --check` (zero line-packing), and a hard **`<= 4,500` Zig LoC** complexity ceiling (currently **`4,494 / 4,500` LoC**).
 
 ---
 
 ## Capabilities
 
 - **Blackwell Native `MXFP8` Training Backend (`--precision mxfp8`, `sm_120a` / `sm_100a`):**
-  - Implements the empirically locked per-component precision floor & fused kernel stack for canonical `qhn` — **12 pure-Zig `sm_120a` PTX kernels, all `0` stack frames and `0` register spills** (`ptxas -arch=sm_120a -O3 -v`):
-    - **Trunk Linear Projections (`W_in` [`1D`/`L2D`/`Q2D`], `W_out`, `W_gu`, `W_down` — 100% of trunk GEMMs, `352` GEMMs/tile at `T1`):** `cuBLASLt` `VEC32_UE8M0` `E4M3 × E4M3` with `quant_mxfp8_bf16` (`21` regs, `2,112 B` smem), single-read dual-layout `quant_mxfp8_dual_bf16` (`26` regs, `2,112 B` smem), and once-per-step cached `W_N + W_T` weights (paired with `FP32` `d_UG_1d` `1D` Cayley gates per `H124a`, `WY_CHUNK = 16` `L2D` `SKR2K`, and chunked `O(C)` `Q2D` `q_c <= 128`).
-    - **Register-Fused Forward Activation Quantization (`-96` quant launches/tile at `T1`):** `qfir_fwd_mxfp8` (`63` regs, `0` barriers; fuses `k = 4` Quaternion FIR + `BF16 d_Xfir` + direct `E4M3+UE8M0/32` output for `W_in`), `mhc_post_pre_fwd_mxfp8` (`78` regs, `32 KiB` smem; fuses exact `FP32` `SO(4)` `d_X4` + `BF16 d_proj_all` + direct `E4M3+UE8M0/32` output for `W_gu`), and `qglu_fwd_mxfp8` (`24` regs, `0` barriers; skips `d_ff_h` write and emits direct `E4M3+UE8M0/32` output for `W_down`).
-    - **Exact-`FP32` Reversal + `BF16` Residual/FIR Backward:** `qfir_bwd_bf16` (`79` regs), `mhc_top_bwd_bf16` (`44` regs), `mhc_pre_post_bwd_bf16` (`120` regs, `256 B` smem; exact `FP32` `d_X4` reversal with `BF16` `d_proj_all`/`d_dX4`/`d_dXn`), and `mhc_pre0_embed_bwd_bf16` (`47` regs, `256 B` smem).
-    - **Persistent RTRL Traces:** `64×128` double-buffered Tensor-Core `MXFP8` `Z_1D` (`rtrl_q1d_fused_update_mxfp8`, `128` regs, `33,024 B` smem; `-768 MiB` at `T1 B=8`) + canonical `BF16` real `Z_2D` (`L2D`) + `BF16` slot-input bank `X_q2d` (`Q2D`).
+  - Implements the empirically locked per-component precision floor & fused kernel stack for canonical `qhn` — **13 pure-Zig `sm_120a` PTX kernels, all `0` stack frames and `0` register spills** (`ptxas -arch=sm_120a -O3 -v`):
+    - **Trunk Linear Projections (`W_in` [`1D`/`L2D`/`Q2D`], `W_out`, `W_gu`, `W_down` — 100% of trunk GEMMs, `352` GEMMs/tile at `T1`):** `cuBLASLt` `VEC32_UE8M0` `E4M3 × E4M3` with `quant_mxfp8_bf16` (`21` regs, `2,112 B` smem), single-read dual-layout `quant_mxfp8_dual_bf16` (`26` regs, `2,112 B` smem), forward-cached transposed `d_Y^T` `E4M3+UE8M0` (`-248 MiB`, `-32` backward `quantMat` launches/tile), and once-per-step cached `W_N + W_T` weights (paired with `FP32` `d_UG_1d` `1D` Cayley gates per `H124a`, `WY_CHUNK = 16` `L2D` `SKR2K`, and chunked `O(C)` `Q2D` `q_c <= 128`).
+    - **Register-Fused Forward & Backward Activation Quantization (`-192` quant/QGLU launches/tile at `T1`):** `qfir_fwd_mxfp8` (`63` regs, `0` barriers; fuses `k = 4` Quaternion FIR + `BF16 d_Xfir` + direct `E4M3+UE8M0/32` output for `W_in`), `mhc_post_pre_fwd_mxfp8` (`78` regs, `32 KiB` smem; fuses exact `FP32` `SO(4)` `d_X4` + `BF16 d_proj_all` + direct `E4M3+UE8M0/32` output for `W_gu`), `qglu_fwd_mxfp8` (`24` regs, `0` barriers; skips `d_ff_h` write and emits direct `E4M3+UE8M0/32` for `W_down`), and `qglu_bwd_mxfp8` (`40` regs, `2,112 B` smem; fuses Q-GLU backward + direct `H^T` + dual `dGU`/`dGU^T` `E4M3+UE8M0/32` emission, cutting `20.5 GiB/step` DRAM).
+    - **Exact-`FP32` Reversal + `BF16` Residual/FIR Backward:** `qfir_bwd_bf16` (`79` regs, `32`-thread `pos_step=64`), `mhc_top_bwd_bf16` (`44` regs), `mhc_pre_post_bwd_bf16` (`120` regs, `256 B` smem; exact `FP32` `d_X4` reversal with `BF16` `d_proj_all`/`d_dX4`/`d_dXn`), and `mhc_pre0_embed_bwd_bf16` (`47` regs, `256 B` smem).
+    - **Persistent RTRL Traces & Exact Memory Arenas:** `64×64` (`256`-thread, `2` CTAs/SM) double-buffered Tensor-Core `MXFP8` `Z_1D` (`rtrl_q1d_fused_update_mxfp8`, `128` regs, `20,608 B` smem; `-768 MiB` at `T1 B=8`) + canonical `BF16` real `Z_2D` (`L2D`) + `BF16` slot-input bank `X_q2d` (`Q2D`), paired with `KC`-exact `perm_arena`, `d_P_tmp`/`bwd_loop_mark` scratch reuse, and tight `work_arena` sizing (`-0.8` to `-1.2 GiB` VRAM).
     - **`Resolvent Muon` + Zero-Extra-VRAM Weight Cache Aliasing:** in-place `BF16` Nesterov matrix momentum `m` (`muon_nesterov_sq_bf16` `32` regs, `muon_norm_to_f16_bf16` `30` regs) stored in the lower half of `opt.d_m_f32`; the `1.74 GiB` `W_N + W_T` `MXFP8` weight cache (`d_w_pool`) **aliases the unused upper half of `opt.d_m_f32`** (`0` extra `cuMemAlloc`), paired with locked `FP16` `PE-3+1` and lossless `BF16`/`FP32` untied Born-Cayley `k = 4` head (`E`, `W_head`, `b_out`) + `W_sq`/`W_so` Engram projections.
     - **Split `FB + Muon` CUDA Graphs + Overlapped Static+Episodic CPU Engram (`H100`):** `graph_fb` + `graph_muon` (capture gated on `local_step >= 2` for deterministic resume) overlap host-side Static (`524,288` rows/block) + Dynamic Episodic (`1,024` rows/block + per-lane `4.25 MiB` 4-way LRU exact-tag suffix cache `N ∈ {3,4,6,8}`) Quaternionic Engram (`copy_stream` async PCIe DMA + multi-threaded CSR sparse RMSProp) behind GPU `Muon` (`0 B` extra GPU VRAM).
   - **Measured RTX 5090 (`sm_120a`, `ReleaseFast`, `--pack-docs`, end-to-end wall-clock) on Canonical `T1 v0.4.0` (`3.091B E1B`, `2048×L32×M512`, `24:6:2` `1D:L2D:Q2D`, `3,090,744,576` params = `939.1M` dense + `2.15B` CPU Engram in `8.02 GiB` RAM + `4.25 MiB/lane` CPU cache):**
@@ -22,16 +22,18 @@ Imports canonical lossless `qhn` (`v0.4.0`: `3.091B E1B` `T1`, `k = 4` Quaternio
     | Precision | Shape `(B, C, K)` | Step Bytes | Throughput (`KiB/s`, `1024 B`) | Daily Volume | Peak GPU VRAM |
     | :--- | :--- | ---: | ---: | ---: | ---: |
     | `BF16` | `B=8 C=512 K=1` | `4,096 B` | `14.0 KiB/s` | `1.24 GB/d` | `26,421 MiB` |
-    | `MXFP8` | `B=8 C=512 K=1` | `4,096 B` | `18.8 KiB/s` (`+34.3%`) | `1.66 GB/d` | `25,791 MiB` |
+    | `MXFP8` | `B=8 C=512 K=1` | `4,096 B` | `19.4 KiB/s` (`+38.6%`) | `1.72 GB/d` | `24,581 MiB` (`-1,840 MiB`) |
     | `BF16` | `B=8 C=512 K=8` | `32,768 B` | `19.7 KiB/s` | `1.74 GB/d` | `26,441 MiB` |
-    | **`MXFP8`** | **`B=8 C=512 K=8` (recommended)** | **`32,768 B`** | **`30.9 KiB/s` (`+56.9%`)** | **`2.73 GB/d`** | **`25,829 MiB` (`-612 MiB`)** |
+    | **`MXFP8`** | **`B=8 C=512 K=8` (recommended)** | **`32,768 B`** | **`31.6 KiB/s` (`+60.4%`)** | **`2.80 GB/d`** | **`25,021 MiB` (`-1,420 MiB`)** |
     | `BF16` | `B=10 C=512 K=8` | `40,960 B` | `20.3 KiB/s` | `1.80 GB/d` | `29,575 MiB` |
-    | `MXFP8` | `B=10 C=512 K=8` | `40,960 B` | `32.1 KiB/s` (`+58.1%`) | `2.84 GB/d` | `28,757 MiB` (`-818 MiB`) |
-    | **`MXFP8`** | **`B=10 C=512 K=16` (peak)** | **`81,920 B`** | **`33.0 KiB/s`** | **`2.92 GB/d`** | **`29,443 MiB`** |
-    | `MXFP8` | `B=4 C=512 K=16` (`24 GiB` GPU) | `32,768 B` | `28.3 KiB/s` | `2.50 GB/d` | `20,273 MiB` |
+    | **`MXFP8`** | **`B=10 C=512 K=8` (peak)** | **`40,960 B`** | **`33.1 KiB/s` (`+63.1%`)** | **`2.93 GB/d`** | **`27,809 MiB` (`-1,766 MiB`)** |
+    | `MXFP8` | `B=10 C=512 K=16` | `81,920 B` | `33.2 KiB/s` | `2.94 GB/d` | `28,451 MiB` |
+    | `MXFP8` | `B=12 C=512 K=8` (`32 GiB` max batch) | `49,152 B` | `31.9 KiB/s` | `2.82 GB/d` | `30,597 MiB` |
+    | `MXFP8` | `B=12 C=512 K=16` (`96 KiB/step`) | `98,304 B` | `32.1 KiB/s` | `2.84 GB/d` | `31,367 MiB` |
+    | `MXFP8` | `B=4 C=512 K=16` (`24 GiB` GPU) | `32,768 B` | `28.5 KiB/s` | `2.52 GB/d` | `19,705 MiB` |
 
   - **Fractal Period-16 (`L = 16`, `Q2D + L2D SKR2K + 1D + Engram`) `.qstate` v5 Resume & Parity Suite (`zig build test -Doptimize=ReleaseFast`, `7/7` PASS):**
-    - `256×L16×M128` (`24.71M` params, `B=2 C=64 K=2`): `MXFP8` vs `BF16` `4step_update_cos = 0.9056` and `.qstate` **v5** save/resume parity **`resume_max_diff = 8.38e-8, resume_cos = 1.00000`** (full `1D`/`L2D`/`Q2D` state + `Z_1D`/`Z_2D`/`X_q2d` RTRL + `EpisodicCache` + `vs_f32` + `BF16` Muon momentum); `64×L16×M32` `BF16` `.qstate` v5 resume & `64×L4×M16` split-brain crash recovery (`< 1e-5`).
+    - `256×L16×M128` (`24.71M` params, `B=2 C=64 K=2`): `MXFP8` vs `BF16` `4step_update_cos = 0.9058` and `.qstate` **v5** save/resume parity **`resume_max_diff = 1.82e-6, resume_cos = 1.00000`** (full `1D`/`L2D`/`Q2D` state + `Z_1D`/`Z_2D`/`X_q2d` RTRL + `EpisodicCache` + `vs_f32` + `BF16` Muon momentum); `64×L16×M32` `BF16` `.qstate` v5 resume & `64×L4×M16` split-brain crash recovery (`< 1e-5`).
   - Auto-disables cleanly on pure CPU (`-Dcuda=false`) and Ampere (`-Dgpu-arch=sm_86`) builds with zero `cuBLASLt` dependency.
 - **Pure-Zig Streaming Corpus Packer (`qhn-train pack`):**
   - Natively reads **Apache Parquet** (`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`; `DATA_PAGE` v1/v2; `PLAIN`, `RLE_DICTIONARY`, `DELTA_LENGTH_BYTE_ARRAY`), **JSONL** (plain, `.gz`, `.zst`), and raw UTF-8 text — **zero Python, zero external libraries**.
@@ -71,14 +73,14 @@ zig build test -Doptimize=ReleaseFast
 
 ---
 
-## Architecture & LoC Budget (`4,485 / 4,500` `zig fmt` LoC)
+## Architecture & LoC Budget (`4,494 / 4,500` `zig fmt` LoC)
 
 | File | Responsibility |
 |---|---|
 | `build.zig` / `build.zig.zon` | Imports pinned `qhn` (`v0.4.0`), auto-enables `mxfp8.cubin` + `cuBLASLt` on Blackwell |
 | `src/ptx.zig` | Reusable `sm_120a` NVPTX intrinsics, `E4M3`/`UE8M0`/`BF16`/`FP16` packing, `BF16` MMA, warp reductions |
-| `src/mxfp8_kernels.zig` | 12 pure-Zig `sm_120a` PTX kernels (`0` spills): `quant_mxfp8_*`, `qfir_*`, `mhc_*`, `qglu_fwd_mxfp8`, `rtrl_q1d_fused_update_mxfp8`, `muon_*_bf16` |
-| `src/mxfp8.zig` | `cuBLASLt VEC32_UE8M0` trunk GEMMs (`1D`/`L2D SKR2K`/`Q2D`) + aliased `d_w_pool` + `BF16` `mHC`/`Muon-m` + `MXFP8` `Z_1D` + `BF16` `Z_2D`/`X_q2d` + split CUDA Graphs (`graph_fb` + `graph_muon`) overlapping Static+Episodic `CpuEngram` |
+| `src/mxfp8_kernels.zig` | 13 pure-Zig `sm_120a` PTX kernels (`0` spills): `quant_mxfp8_*`, `qfir_*`, `mhc_*`, `qglu_{fwd,bwd}_mxfp8`, `rtrl_q1d_fused_update_mxfp8`, `muon_*_bf16` |
+| `src/mxfp8.zig` | `cuBLASLt VEC32_UE8M0` trunk GEMMs (`1D`/`L2D SKR2K`/`Q2D`) + forward-cached `d_Y^T` `E4M3` + aliased `d_w_pool` + `BF16` `mHC`/`Muon-m` + `64×64` `MXFP8` `Z_1D` + `BF16` `Z_2D`/`X_q2d` + exact arenas + split CUDA Graphs (`graph_fb` + `graph_muon`) overlapping Static+Episodic `CpuEngram` |
 | `src/pack.zig` | Pure-Zig Parquet (`UNCOMPRESSED`/`SNAPPY`/`GZIP`/`ZSTD`) & JSONL/text → `bin+idx` packer |
 | `src/corpus.zig` | Multi-domain weighted positional `bin+idx` streamer + deterministic lane cursors |
 | `src/state.zig` | Atomic `.safetensors` + chunked `.qstate` v5 (`BF16`/`MXFP8`, `1D`/`L2D`/`Q2D` `H_t` + `Z_1D`/`Z_2D`/`X_q2d`, `CpuEngram` `wins`/`wlens`/`EpisodicCache` + `vs_f32`) + rotation ring |
